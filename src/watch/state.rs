@@ -1,6 +1,6 @@
+use crate::crypto::{set_dir_mode_0700, set_file_mode_0600, utc_now_rfc3339};
 use anyhow::{Context, Result};
-use chrono::Utc;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -13,6 +13,8 @@ pub struct CachedSession {
     pub session_secret: String,
     pub last_upsert_epoch: i64,
     pub last_nudged_seq: i64,
+    pub last_cwd: Option<String>,
+    pub last_git_branch: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,13 +37,28 @@ impl WatchState {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
+            let _ = set_dir_mode_0700(parent);
         }
+        // Item 13: Pre-create DB file with 0600 before SQLite opens it.
+        if !path.exists() {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let _ = opts.open(path);
+        }
+
         let conn = Connection::open(path)
             .with_context(|| format!("open watch state db {}", path.display()))?;
+        let _ = set_file_mode_0600(path);
+
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
+            "PRAGMA busy_timeout = 2000;
              PRAGMA synchronous = NORMAL;
-             PRAGMA busy_timeout = 2000;
+             PRAGMA journal_mode = WAL;
 
              CREATE TABLE IF NOT EXISTS watch_meta (
                  key   TEXT PRIMARY KEY,
@@ -55,6 +72,8 @@ impl WatchState {
                  session_secret    TEXT NOT NULL,
                  last_upsert_epoch INTEGER NOT NULL DEFAULT 0,
                  last_nudged_seq   INTEGER NOT NULL DEFAULT 0,
+                 last_cwd          TEXT,
+                 last_git_branch   TEXT,
                  PRIMARY KEY(runtime, runtime_sess_id)
              );
 
@@ -65,9 +84,23 @@ impl WatchState {
                  agent_id               TEXT PRIMARY KEY,
                  unread_count           INTEGER NOT NULL DEFAULT 0,
                  latest_deliverable_seq INTEGER NOT NULL DEFAULT 0,
+                 last_applied_seq       INTEGER NOT NULL DEFAULT 0,
                  updated_at             TEXT NOT NULL
              );",
         )?;
+
+        // Safe additive migrations for pre-existing watch-state.db files
+        let _ = conn.execute("ALTER TABLE watch_sessions ADD COLUMN last_cwd TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE watch_sessions ADD COLUMN last_git_branch TEXT",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE watch_inbox ADD COLUMN last_applied_seq INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+
+        let _ = set_file_mode_0600(path);
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -112,7 +145,8 @@ impl WatchState {
     ) -> Result<Option<CachedSession>> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
-            "SELECT runtime, runtime_sess_id, agent_id, session_secret, last_upsert_epoch, last_nudged_seq
+            "SELECT runtime, runtime_sess_id, agent_id, session_secret, last_upsert_epoch,
+                    last_nudged_seq, last_cwd, last_git_branch
              FROM watch_sessions
              WHERE runtime = ?1 AND runtime_sess_id = ?2",
             params![runtime, runtime_sess_id],
@@ -124,6 +158,8 @@ impl WatchState {
                     session_secret: r.get(3)?,
                     last_upsert_epoch: r.get(4)?,
                     last_nudged_seq: r.get(5)?,
+                    last_cwd: r.get(6)?,
+                    last_git_branch: r.get(7)?,
                 })
             },
         )
@@ -131,6 +167,7 @@ impl WatchState {
         .map_err(Into::into)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn upsert_cached_session(
         &self,
         runtime: &str,
@@ -138,32 +175,59 @@ impl WatchState {
         agent_id: &str,
         session_secret: Option<&str>,
         now_epoch: i64,
+        cwd: Option<&str>,
+        git_branch: Option<&str>,
     ) -> Result<CachedSession> {
         let conn = self.conn.lock().unwrap();
-        let existing: Option<(String, i64)> = conn
+        let existing: Option<(String, i64, Option<String>, Option<String>)> = conn
             .query_row(
-                "SELECT session_secret, last_nudged_seq FROM watch_sessions
+                "SELECT session_secret, last_nudged_seq, last_cwd, last_git_branch
+                 FROM watch_sessions
                  WHERE runtime = ?1 AND runtime_sess_id = ?2",
                 params![runtime, runtime_sess_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
 
-        let (secret, last_nudged) = match (existing, session_secret) {
-            (Some((_, nudged)), Some(new_sec)) => (new_sec.to_string(), nudged),
-            (Some((old_sec, nudged)), None) => (old_sec, nudged),
-            (None, Some(new_sec)) => (new_sec.to_string(), 0),
-            (None, None) => (String::new(), 0),
+        let (secret, last_nudged, prev_cwd, prev_branch) = match existing {
+            Some((old_sec, nudged, old_cwd, old_br)) => (
+                session_secret
+                    .map(|s| s.to_string())
+                    .unwrap_or(old_sec),
+                nudged,
+                old_cwd,
+                old_br,
+            ),
+            None => (
+                session_secret.unwrap_or("").to_string(),
+                0,
+                None,
+                None,
+            ),
         };
+        let next_cwd = cwd.map(String::from).or(prev_cwd);
+        let next_branch = git_branch.map(String::from).or(prev_branch);
 
         conn.execute(
-            "INSERT INTO watch_sessions (runtime, runtime_sess_id, agent_id, session_secret, last_upsert_epoch, last_nudged_seq)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO watch_sessions
+             (runtime, runtime_sess_id, agent_id, session_secret, last_upsert_epoch, last_nudged_seq, last_cwd, last_git_branch)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(runtime, runtime_sess_id) DO UPDATE SET
                  agent_id = excluded.agent_id,
                  session_secret = excluded.session_secret,
-                 last_upsert_epoch = excluded.last_upsert_epoch",
-            params![runtime, runtime_sess_id, agent_id, secret, now_epoch, last_nudged],
+                 last_upsert_epoch = excluded.last_upsert_epoch,
+                 last_cwd = excluded.last_cwd,
+                 last_git_branch = excluded.last_git_branch",
+            params![
+                runtime,
+                runtime_sess_id,
+                agent_id,
+                secret,
+                now_epoch,
+                last_nudged,
+                next_cwd,
+                next_branch
+            ],
         )?;
 
         Ok(CachedSession {
@@ -173,38 +237,34 @@ impl WatchState {
             session_secret: secret,
             last_upsert_epoch: now_epoch,
             last_nudged_seq: last_nudged,
+            last_cwd: next_cwd,
+            last_git_branch: next_branch,
         })
     }
 
-    /// Update inbox unread count and monotonic `latest_deliverable_seq` from authenticated SSE.
+    /// Update inbox unread count and monotonic `latest_deliverable_seq` from authenticated SSE/summary.
+    /// Item 4: Guarded by `last_applied_seq <= applied_seq` so stale replayed SSE frames can NEVER
+    /// overwrite newer reconciled counts!
     pub fn record_inbox_update(
         &self,
         agent_id: &str,
         unread_count: i64,
         deliverable_seq: Option<i64>,
+        applied_seq: i64,
     ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
-        let now = Utc::now().to_rfc3339();
-        let prev_seq: i64 = conn
-            .query_row(
-                "SELECT latest_deliverable_seq FROM watch_inbox WHERE agent_id = ?1",
-                params![agent_id],
-                |r| r.get(0),
-            )
-            .optional()?
-            .unwrap_or(0);
-        let next_seq = match deliverable_seq {
-            Some(s) => prev_seq.max(s),
-            None => prev_seq,
-        };
+        let now = utc_now_rfc3339();
+        let deliv_seq = deliverable_seq.unwrap_or(0);
         conn.execute(
-            "INSERT INTO watch_inbox (agent_id, unread_count, latest_deliverable_seq, updated_at)
-             VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO watch_inbox (agent_id, unread_count, latest_deliverable_seq, last_applied_seq, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(agent_id) DO UPDATE SET
                  unread_count = excluded.unread_count,
                  latest_deliverable_seq = MAX(watch_inbox.latest_deliverable_seq, excluded.latest_deliverable_seq),
-                 updated_at = excluded.updated_at",
-            params![agent_id, unread_count.max(0), next_seq, now],
+                 last_applied_seq = excluded.last_applied_seq,
+                 updated_at = excluded.updated_at
+             WHERE watch_inbox.last_applied_seq <= excluded.last_applied_seq",
+            params![agent_id, unread_count.max(0), deliv_seq, applied_seq, now],
         )?;
         Ok(())
     }
@@ -217,73 +277,62 @@ impl WatchState {
         runtime_sess_id: &str,
         latch: bool,
     ) -> Result<CheckAndLatchResult> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute_batch("BEGIN IMMEDIATE;")?;
-        let res = (|| -> Result<CheckAndLatchResult> {
-            let sess: Option<(String, i64)> = conn
-                .query_row(
-                    "SELECT agent_id, last_nudged_seq
-                     FROM watch_sessions
-                     WHERE runtime = ?1 AND runtime_sess_id = ?2",
-                    params![runtime, runtime_sess_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let sess: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT agent_id, last_nudged_seq
+                 FROM watch_sessions
+                 WHERE runtime = ?1 AND runtime_sess_id = ?2",
+                params![runtime, runtime_sess_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
 
-            let Some((agent_id, mut last_nudged_seq)) = sess else {
-                return Ok(CheckAndLatchResult {
-                    found: false,
-                    agent_id: None,
-                    unread_count: 0,
-                    latest_deliverable_seq: 0,
-                    last_nudged_seq: 0,
-                    should_nudge: false,
-                });
-            };
+        let Some((agent_id, mut last_nudged_seq)) = sess else {
+            tx.commit()?;
+            return Ok(CheckAndLatchResult {
+                found: false,
+                agent_id: None,
+                unread_count: 0,
+                latest_deliverable_seq: 0,
+                last_nudged_seq: 0,
+                should_nudge: false,
+            });
+        };
 
-            let (unread_count, latest_deliverable_seq): (i64, i64) = conn
-                .query_row(
-                    "SELECT unread_count, latest_deliverable_seq
-                     FROM watch_inbox
-                     WHERE agent_id = ?1",
-                    params![agent_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?
-                .unwrap_or((0, 0));
+        let (unread_count, latest_deliverable_seq): (i64, i64) = tx
+            .query_row(
+                "SELECT unread_count, latest_deliverable_seq
+                 FROM watch_inbox
+                 WHERE agent_id = ?1",
+                params![agent_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or((0, 0));
 
-            let has_new = unread_count > 0 && latest_deliverable_seq > last_nudged_seq;
-            let should_nudge = has_new && latch;
-            if should_nudge {
-                conn.execute(
-                    "UPDATE watch_sessions
-                     SET last_nudged_seq = ?1
-                     WHERE runtime = ?2 AND runtime_sess_id = ?3",
-                    params![latest_deliverable_seq, runtime, runtime_sess_id],
-                )?;
-                last_nudged_seq = latest_deliverable_seq;
-            }
-
-            Ok(CheckAndLatchResult {
-                found: true,
-                agent_id: Some(agent_id),
-                unread_count,
-                latest_deliverable_seq,
-                last_nudged_seq,
-                should_nudge,
-            })
-        })();
-
-        match res {
-            Ok(val) => {
-                conn.execute_batch("COMMIT;")?;
-                Ok(val)
-            }
-            Err(e) => {
-                let _ = conn.execute_batch("ROLLBACK;");
-                Err(e)
-            }
+        let has_new = unread_count > 0 && latest_deliverable_seq > last_nudged_seq;
+        let should_nudge = has_new && latch;
+        if should_nudge {
+            tx.execute(
+                "UPDATE watch_sessions
+                 SET last_nudged_seq = ?1
+                 WHERE runtime = ?2 AND runtime_sess_id = ?3",
+                params![latest_deliverable_seq, runtime, runtime_sess_id],
+            )?;
+            last_nudged_seq = latest_deliverable_seq;
         }
+
+        tx.commit()?;
+        Ok(CheckAndLatchResult {
+            found: true,
+            agent_id: Some(agent_id),
+            unread_count,
+            latest_deliverable_seq,
+            last_nudged_seq,
+            should_nudge,
+        })
     }
 }
 
@@ -293,7 +342,7 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn persisted_monotonic_watermarks_and_atomic_check_and_latch() {
+    fn persisted_monotonic_watermarks_and_stale_replay_guard() {
         let tmp = TempDir::new().unwrap();
         let db_path = tmp.path().join("watch-state.db");
 
@@ -302,11 +351,12 @@ mod tests {
             assert_eq!(st.advance_last_event_seq(10).unwrap(), 10);
             assert_eq!(st.advance_last_event_seq(5).unwrap(), 10); // monotonic
 
-            st.upsert_cached_session("antigravity", "c1", "ag-1", Some("sec"), 100)
+            st.upsert_cached_session("antigravity", "c1", "ag-1", Some("sec"), 100, None, None)
                 .unwrap();
-            st.record_inbox_update("ag-1", 2, Some(10)).unwrap();
+            st.record_inbox_update("ag-1", 2, Some(10), 10).unwrap();
 
-            // Unlatched read does NOT advance last_nudged_seq
+            // Stale replayed frame (applied_seq = 5 < 10) MUST NOT clobber newer reconciled count!
+            st.record_inbox_update("ag-1", 0, None, 5).unwrap();
             let peek = st.check_and_latch("antigravity", "c1", false).unwrap();
             assert_eq!(peek.unread_count, 2);
             assert!(!peek.should_nudge);
@@ -330,7 +380,7 @@ mod tests {
         assert_eq!(after_restart.last_nudged_seq, 10);
 
         // New deliverable event_seq=12 surfaces once
-        st2.record_inbox_update("ag-1", 3, Some(12)).unwrap();
+        st2.record_inbox_update("ag-1", 3, Some(12), 12).unwrap();
         let next = st2.check_and_latch("antigravity", "c1", true).unwrap();
         assert!(next.should_nudge);
         assert_eq!(next.unread_count, 3);

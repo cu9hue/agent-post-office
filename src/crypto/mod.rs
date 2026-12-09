@@ -1,12 +1,32 @@
 use anyhow::{anyhow, Context, Result};
+use chrono::{DateTime, SecondsFormat, Utc};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::Path;
 use subtle::ConstantTimeEq;
 use ulid::Ulid;
+
+/// Fixed-width UTC RFC-3339 timestamp with microsecond precision (`Z` suffix)
+/// so SQLite text comparisons are strictly monotonic and timezone-consistent.
+pub fn format_utc_rfc3339(dt: DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(SecondsFormat::Micros, true)
+}
+
+pub fn utc_now_rfc3339() -> String {
+    format_utc_rfc3339(Utc::now())
+}
+
+/// Parse an external RFC-3339 timestamp and normalize it to fixed-width UTC micros (`Z`).
+pub fn normalize_rfc3339_utc(raw: &str) -> Result<String> {
+    let dt = DateTime::parse_from_rfc3339(raw.trim())
+        .with_context(|| format!("invalid RFC-3339 timestamp: {}", raw))?;
+    Ok(format_utc_rfc3339(dt.with_timezone(&Utc)))
+}
 
 /// Compute lowercase hex SHA-256 of raw bytes.
 pub fn sha256_hex(data: &[u8]) -> String {
@@ -78,7 +98,7 @@ impl KeyPair {
         let verifying = signing.verifying_key();
         let pub_fp = sha256_hex(verifying.as_bytes());
         let kid = format!("kid_{}", &pub_fp[..12]);
-        let created_at = chrono::Utc::now().to_rfc3339();
+        let created_at = utc_now_rfc3339();
         Self {
             kid,
             signing,
@@ -116,13 +136,8 @@ impl KeyPair {
     }
 
     pub fn save_to_path(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string_pretty(&self.to_stored())?;
-        std::fs::write(path, json)?;
-        set_file_mode_0600(path)?;
-        Ok(())
+        write_secret_file_0600(path, json.as_bytes())
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self> {
@@ -189,10 +204,52 @@ impl AuditCheckpoint {
         }
     }
 
+    /// Verify signature against a pinned trusted public key (rejecting attacker-supplied keys).
+    pub fn verify_pinned(&self, trusted_public_hex: &str) -> Result<bool> {
+        if !constant_time_eq(&self.public_hex, trusted_public_hex) {
+            return Ok(false);
+        }
+        let preimage = Self::preimage(self.seq, &self.event_hash, &self.ts, &self.kid);
+        verify_ed25519(trusted_public_hex, &preimage, &self.signature_hex)
+    }
+
     pub fn verify(&self) -> Result<bool> {
         let preimage = Self::preimage(self.seq, &self.event_hash, &self.ts, &self.kid);
         verify_ed25519(&self.public_hex, &preimage, &self.signature_hex)
     }
+}
+
+/// Create or atomically replace a secret file with `0600` permissions before any bytes are written,
+/// preventing permission TOCTOU windows.
+pub fn write_secret_file_0600(path: &Path, contents: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let tmp_path = path.with_extension(format!(
+        "tmp.{}",
+        generate_id("sec")
+    ));
+
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let mut file = opts
+        .open(&tmp_path)
+        .with_context(|| format!("create secret temp file {}", tmp_path.display()))?;
+    file.write_all(contents)?;
+    file.sync_all()?;
+    drop(file);
+
+    set_file_mode_0600(&tmp_path)?;
+    std::fs::rename(&tmp_path, path)
+        .with_context(|| format!("rename secret file into {}", path.display()))?;
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -235,16 +292,27 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_ed25519_sign_and_tamper_reject() {
+    fn checkpoint_ed25519_sign_and_pinned_verify() {
         let kp = KeyPair::generate();
+        let attacker = KeyPair::generate();
         let mut cp = AuditCheckpoint::sign(
             &kp,
             42,
             sha256_hex(b"event-42"),
-            "2026-12-09T00:00:00Z".to_string(),
+            utc_now_rfc3339(),
         );
-        assert!(cp.verify().unwrap());
+        assert!(cp.verify_pinned(&kp.public_hex()).unwrap());
+        assert!(!cp.verify_pinned(&attacker.public_hex()).unwrap());
+
+        let forged = AuditCheckpoint::sign(
+            &attacker,
+            42,
+            sha256_hex(b"event-42"),
+            cp.ts.clone(),
+        );
+        assert!(!forged.verify_pinned(&kp.public_hex()).unwrap());
+
         cp.seq = 43;
-        assert!(!cp.verify().unwrap());
+        assert!(!cp.verify_pinned(&kp.public_hex()).unwrap());
     }
 }

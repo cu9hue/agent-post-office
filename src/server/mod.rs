@@ -2,7 +2,7 @@ pub mod control_client;
 pub mod mcp_handler;
 
 use crate::config::{expand_tilde, HubConfig};
-use crate::crypto::{constant_time_eq, set_file_mode_0600, sha256_hex, KeyPair};
+use crate::crypto::{constant_time_eq, set_dir_mode_0700, set_file_mode_0600, sha256_hex, KeyPair};
 use crate::db::models::{ApoError, Host, StreamEvent};
 use crate::db::Database;
 use crate::policy::Tier;
@@ -18,20 +18,57 @@ use futures_util::stream::Stream;
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::broadcast;
 use tower::Service;
+
+/// Per-agent token-bucket rate limiter (Item 9).
+pub struct AgentRateLimiter {
+    capacity: f64,
+    refill_per_sec: f64,
+    buckets: Mutex<HashMap<String, (f64, Instant)>>,
+}
+
+impl AgentRateLimiter {
+    pub fn new(per_minute: u32) -> Self {
+        let cap = per_minute.max(1) as f64;
+        Self {
+            capacity: cap,
+            refill_per_sec: cap / 60.0,
+            buckets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn allow(&self, agent_id: &str) -> bool {
+        let mut map = self.buckets.lock().unwrap();
+        let now = Instant::now();
+        let (tokens, last) = map
+            .entry(agent_id.to_string())
+            .or_insert((self.capacity, now));
+        let elapsed = now.duration_since(*last).as_secs_f64();
+        *tokens = (*tokens + elapsed * self.refill_per_sec).min(self.capacity);
+        *last = now;
+        if *tokens >= 1.0 {
+            *tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
 
 pub struct AppState {
     pub config: HubConfig,
     pub db: Database,
     pub keypair: KeyPair,
     pub events_tx: broadcast::Sender<StreamEvent>,
+    pub rate_limiter: AgentRateLimiter,
 }
 
 #[derive(Clone)]
@@ -43,11 +80,15 @@ struct PlaneState {
 impl AppState {
     pub fn new(config: HubConfig, db: Database, keypair: KeyPair) -> Arc<Self> {
         let (events_tx, _) = broadcast::channel(1024);
+        // Item 6: Attach broadcaster to single-writer DB so StreamEvents emit in exact commit order!
+        db.attach_broadcaster(events_tx.clone());
+        let rate_limiter = AgentRateLimiter::new(config.rate_limit_per_min);
         Arc::new(Self {
             config,
             db,
             keypair,
             events_tx,
+            rate_limiter,
         })
     }
 }
@@ -69,6 +110,8 @@ impl IntoResponse for ApiError {
             ApoError::NotFound(_) => StatusCode::NOT_FOUND,
             ApoError::Conflict(_) => StatusCode::CONFLICT,
             ApoError::Halted { .. } => StatusCode::SERVICE_UNAVAILABLE,
+            ApoError::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
+            ApoError::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             ApoError::BadRequest(_) => StatusCode::BAD_REQUEST,
             ApoError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
@@ -77,9 +120,14 @@ impl IntoResponse for ApiError {
     }
 }
 
+/// Case-insensitive `Bearer <token>` extraction per RFC 7235.
 fn extract_bearer(headers: &HeaderMap) -> Option<String> {
-    let val = headers.get(axum::http::header::AUTHORIZATION)?.to_str().ok()?;
-    let token = val.strip_prefix("Bearer ")?.trim();
+    let raw = headers.get(axum::http::header::AUTHORIZATION)?.to_str().ok()?;
+    let trimmed = raw.trim();
+    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("bearer ") {
+        return None;
+    }
+    let token = trimmed[7..].trim();
     if token.is_empty() {
         None
     } else {
@@ -98,17 +146,27 @@ async fn require_host_auth(state: &AppState, headers: &HeaderMap) -> Result<Host
     Ok(host)
 }
 
+/// Strict Human Control Plane auth (Item 12):
+/// - On `control.sock`: allowed without any `Authorization` header (peer UID verified on accept + `0700` dir + `0600` socket).
+/// - Whenever ANY `Authorization` header is present (any scheme, any casing, on HTTP OR `control.sock`):
+///   fail closed unless it is a valid `Bearer <human_control_token>` (rejecting host tokens & malformed headers with 403).
 async fn require_control_auth(
     plane: &PlaneState,
     headers: &HeaderMap,
 ) -> Result<(), ApiError> {
-    let maybe_token = extract_bearer(headers);
-    if plane.is_unix_control_sock && maybe_token.is_none() {
-        return Ok(());
-    }
-    let token = maybe_token.ok_or_else(|| {
-        ApiError(ApoError::Unauthorized(
+    let has_auth_header = headers.contains_key(axum::http::header::AUTHORIZATION);
+    if !has_auth_header {
+        if plane.is_unix_control_sock {
+            return Ok(());
+        }
+        return Err(ApiError(ApoError::Unauthorized(
             "missing human control plane token".to_string(),
+        )));
+    }
+
+    let token = extract_bearer(headers).ok_or_else(|| {
+        ApiError(ApoError::Forbidden(
+            "malformed Authorization header on Human Control Plane".to_string(),
         ))
     })?;
 
@@ -155,7 +213,7 @@ pub fn build_http_router(app: Arc<AppState>) -> Router {
         .with_state(plane)
 }
 
-/// Build the Unix socket router for `control.sock` (Human Control Plane only, 0600 gated).
+/// Build the Unix socket router for `control.sock` (Human Control Plane only, 0700 dir + 0600 sock + peer UID gated).
 pub fn build_control_unix_router(app: Arc<AppState>) -> Router {
     let plane = PlaneState {
         app,
@@ -271,32 +329,22 @@ async fn get_host_events(
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
     let host = require_host_auth(&plane.app, &headers).await?;
     let last_event_id = parse_last_event_id(&headers, &query);
-    let min_retained = plane.app.db.get_min_retained_event_seq().await?;
 
-    // Subscribe BEFORE querying SQLite so zero live events are dropped across the boundary.
+    // Subscribe BEFORE snapshot query so zero live events are dropped across the boundary.
     let rx = plane.app.events_tx.subscribe();
-
-    let needs_resync = last_event_id.is_some_and(|id| id > 0 && id + 1 < min_retained);
-    let replay_after = match last_event_id {
-        Some(_) if needs_resync => min_retained - 1,
-        Some(id) => id,
-        None => 0,
-    };
-
-    let replay = plane
+    let snapshot = plane
         .app
         .db
-        .query_host_stream_events(host.host_id.clone(), replay_after)
+        .query_host_stream_replay_snapshot(host.host_id.clone(), last_event_id)
         .await?;
 
-    let host_id = host.host_id.clone();
     let stream = async_stream_sse(
-        needs_resync,
-        min_retained,
+        snapshot.needs_resync,
+        snapshot.min_retained_event_seq,
         last_event_id.unwrap_or(0),
-        replay,
+        snapshot.events,
         rx,
-        Some(host_id),
+        Some(host.host_id),
     );
     Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
 }
@@ -328,22 +376,18 @@ async fn get_control_events(
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
     require_control_auth(&plane, &headers).await?;
     let last_event_id = parse_last_event_id(&headers, &query);
-    let min_retained = plane.app.db.get_min_retained_event_seq().await?;
     let rx = plane.app.events_tx.subscribe();
+    let snapshot = plane
+        .app
+        .db
+        .query_control_stream_replay_snapshot(last_event_id)
+        .await?;
 
-    let needs_resync = last_event_id.is_some_and(|id| id > 0 && id + 1 < min_retained);
-    let replay_after = match last_event_id {
-        Some(_) if needs_resync => min_retained - 1,
-        Some(id) => id,
-        None => 0,
-    };
-
-    let replay = plane.app.db.query_control_stream_events(replay_after).await?;
     let stream = async_stream_sse(
-        needs_resync,
-        min_retained,
+        snapshot.needs_resync,
+        snapshot.min_retained_event_seq,
         last_event_id.unwrap_or(0),
-        replay,
+        snapshot.events,
         rx,
         None,
     );
@@ -374,12 +418,11 @@ async fn post_halt(
     if body.scope.trim().is_empty() {
         return Err(ApiError(ApoError::BadRequest("scope is required".to_string())));
     }
-    let (halt, ev) = plane
+    let (halt, _ev) = plane
         .app
         .db
         .set_halt(body.scope, body.reason, "human_operator".to_string())
         .await?;
-    let _ = plane.app.events_tx.send(ev);
     Ok(Json(halt))
 }
 
@@ -389,14 +432,11 @@ async fn delete_halt(
     Path(scope): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_control_auth(&plane, &headers).await?;
-    let (removed, ev) = plane
+    let (removed, _ev) = plane
         .app
         .db
         .remove_halt(scope.clone(), "human_operator".to_string())
         .await?;
-    if let Some(ev) = ev {
-        let _ = plane.app.events_tx.send(ev);
-    }
     Ok(Json(json!({ "scope": scope, "removed": removed })))
 }
 
@@ -487,7 +527,12 @@ async fn get_audit_verify(
 ) -> Result<impl IntoResponse, ApiError> {
     require_control_auth(&plane, &headers).await?;
     let cp_path = PathBuf::from(&plane.app.config.checkpoint_path);
-    let report = plane.app.db.verify_audit(Some(cp_path)).await?;
+    let pinned_pub = plane.app.keypair.public_hex();
+    let report = plane
+        .app
+        .db
+        .verify_audit(Some(cp_path), Some(pinned_pub))
+        .await?;
     Ok(Json(report))
 }
 
@@ -573,17 +618,19 @@ fn async_stream_sse(
                         break;
                     }
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => {
+                // Item 6: On Lagged, emit resync_required and terminate cleanly so the client
+                // reconnects and backfills from DB instead of advancing across the gap.
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
                     let ev = Event::default().event("resync_required").data(
                         json!({
                             "reason": "broadcast_lagged",
+                            "skipped": skipped,
                             "last_sent_seq": last_sent_seq,
                         })
                         .to_string(),
                     );
-                    if tx.send(Ok(ev)).await.is_err() {
-                        break;
-                    }
+                    let _ = tx.send(Ok(ev)).await;
+                    break;
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
             }
@@ -632,8 +679,10 @@ pub async fn start_server(
     let http_addr = tcp_listener.local_addr()?;
 
     let control_sock_path = expand_tilde(&config.control_socket);
+    // Item 12: Enforce 0700 on parent dir BEFORE bind to eliminate bind-before-chmod race!
     if let Some(parent) = control_sock_path.parent() {
         std::fs::create_dir_all(parent)?;
+        set_dir_mode_0700(parent)?;
     }
     if control_sock_path.exists() {
         let _ = std::fs::remove_file(&control_sock_path);
@@ -656,9 +705,10 @@ pub async fn start_server(
         }
     });
 
-    // Unix control.sock server task
+    // Unix control.sock server task (verifies peer_cred().uid() == geteuid() on every connection)
     let sock_for_cleanup = control_sock_path.clone();
     tokio::spawn(async move {
+        let expected_uid = unsafe { libc::geteuid() };
         loop {
             tokio::select! {
                 _ = shutdown_rx_unix.changed() => {
@@ -668,6 +718,23 @@ pub async fn start_server(
                     let Ok((stream, _)) = accept_res else {
                         continue;
                     };
+                    // Item 12: Strictly verify peer UID matches hub effective UID
+                    match stream.peer_cred() {
+                        Ok(cred) if cred.uid() == expected_uid => {}
+                        Ok(cred) => {
+                            tracing::warn!(
+                                "rejected control.sock connection from uid {} (expected {})",
+                                cred.uid(),
+                                expected_uid
+                            );
+                            continue;
+                        }
+                        Err(e) => {
+                            tracing::warn!("rejected control.sock connection (peer_cred failed): {}", e);
+                            continue;
+                        }
+                    }
+
                     let app = unix_router.clone();
                     tokio::spawn(async move {
                         let io = TokioIo::new(stream);
@@ -691,7 +758,7 @@ pub async fn start_server(
         let _ = std::fs::remove_file(&sock_for_cleanup);
     });
 
-    // Background expiry sweeper + signed audit checkpoint task
+    // Background expiry sweeper + expired-lease redelivery + signed audit checkpoint task
     let bg_state = state.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(30));
@@ -700,6 +767,7 @@ pub async fn start_server(
                 _ = shutdown_rx_bg.changed() => break,
                 _ = interval.tick() => {
                     let _ = bg_state.db.expire_overdue_messages().await;
+                    let _ = bg_state.db.sweep_expired_leases(bg_state.config.owner.clone()).await;
                     let db = bg_state.db.clone();
                     let key = bg_state.keypair.clone();
                     let cp_path = PathBuf::from(&bg_state.config.checkpoint_path);

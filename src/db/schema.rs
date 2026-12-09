@@ -231,18 +231,21 @@ END;
 INSERT OR IGNORE INTO stream_meta(key, value) VALUES ('min_retained_event_seq', '1');
 "#;
 
+/// Configure per-connection pragmas (`busy_timeout` FIRST so subsequent statements never fail
+/// immediately on SQLITE_BUSY; does NOT toggle `journal_mode` on every reader open).
 pub fn configure_pragmas(conn: &Connection) -> Result<()> {
     conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
+        "PRAGMA busy_timeout = 5000;
          PRAGMA foreign_keys = ON;
-         PRAGMA synchronous = NORMAL;
-         PRAGMA busy_timeout = 5000;",
+         PRAGMA synchronous = NORMAL;",
     )?;
     Ok(())
 }
 
+/// Initialize database schema and enable WAL mode once on the writer connection.
 pub fn init_schema(conn: &Connection) -> Result<()> {
     configure_pragmas(conn)?;
+    conn.execute_batch("PRAGMA journal_mode = WAL;")?;
     conn.execute_batch(SCHEMA_SQL)?;
     Ok(())
 }

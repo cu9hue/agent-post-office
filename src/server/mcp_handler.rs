@@ -1,5 +1,5 @@
 use crate::db::models::{ApoError, Host};
-use crate::policy::frame_untrusted_message;
+use crate::policy::{frame_untrusted_message, Tier};
 use crate::server::AppState;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -15,10 +15,10 @@ pub struct JsonRpcRequest {
     pub params: Value,
 }
 
+/// JSON-RPC 2.0 response. Always serializes `"id"` (including `"id": null` when `id` is `None`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JsonRpcResponse {
     pub jsonrpc: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<Value>,
@@ -64,6 +64,8 @@ impl JsonRpcResponse {
             ApoError::NotFound(_) => (-32004, "not_found"),
             ApoError::Conflict(_) => (-32009, "conflict"),
             ApoError::Halted { .. } => (-32010, "halted"),
+            ApoError::TooManyRequests(_) => (-32029, "rate_limited"),
+            ApoError::ServiceUnavailable(_) => (-32053, "queue_full"),
             ApoError::BadRequest(_) => (-32602, "invalid_params"),
             ApoError::Internal(_) => (-32603, "internal_error"),
         };
@@ -137,7 +139,7 @@ pub fn mcp_tools_schema() -> Value {
             },
             {
                 "name": "reply_message",
-                "description": "Reply to a message, recording in_reply_to and auto-acking the referenced message.",
+                "description": "Reply to a message, recording in_reply_to and auto-acking the referenced message (requires fence_token when replying to a leased message).",
                 "inputSchema": {
                     "type": "object",
                     "required": ["in_reply_to", "body"],
@@ -147,7 +149,7 @@ pub fn mcp_tools_schema() -> Value {
                         "in_reply_to": { "type": "string" },
                         "body": { "type": "string" },
                         "client_msg_id": { "type": "string" },
-                        "fence_token": { "type": "string" },
+                        "fence_token": { "type": "string", "description": "Required when auto-acking a leased message from check_inbox" },
                         "ttl_seconds": { "type": "integer" }
                     }
                 }
@@ -184,6 +186,19 @@ pub fn mcp_tools_schema() -> Value {
     })
 }
 
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26"];
+
+fn negotiate_protocol_version(params: &Value) -> &'static str {
+    if let Some(req_ver) = params.get("protocolVersion").and_then(|v| v.as_str()) {
+        for supported in SUPPORTED_PROTOCOL_VERSIONS {
+            if *supported == req_ver {
+                return supported;
+            }
+        }
+    }
+    "2024-11-05"
+}
+
 pub async fn handle_mcp_rpc(
     state: Arc<AppState>,
     host: Host,
@@ -194,20 +209,25 @@ pub async fn handle_mcp_rpc(
     }
 
     match req.method.as_str() {
-        "initialize" => JsonRpcResponse::ok(
-            req.id,
-            json!({
-                "protocolVersion": "2024-11-05",
-                "capabilities": {
-                    "tools": {}
-                },
-                "serverInfo": {
-                    "name": "apo",
-                    "version": env!("CARGO_PKG_VERSION")
-                }
-            }),
-        ),
-        "notifications/initialized" | "ping" => JsonRpcResponse::ok(req.id, json!({})),
+        "initialize" => {
+            let negotiated = negotiate_protocol_version(&req.params);
+            JsonRpcResponse::ok(
+                req.id,
+                json!({
+                    "protocolVersion": negotiated,
+                    "capabilities": {
+                        "tools": {}
+                    },
+                    "serverInfo": {
+                        "name": "apo",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }),
+            )
+        }
+        "notifications/initialized" | "notifications/cancelled" | "ping" => {
+            JsonRpcResponse::ok(req.id, json!({}))
+        }
         "tools/list" => JsonRpcResponse::ok(req.id, mcp_tools_schema()),
         "tools/call" => handle_tool_call(state, host, req.id, req.params).await,
         other => JsonRpcResponse::err(req.id, -32601, format!("method not found: {}", other), None),
@@ -272,22 +292,38 @@ async fn handle_tool_call(
     let owner = state.config.owner.clone();
 
     match tool_name {
-        "list_peers" => match state.db.list_active_peers(owner, 30).await {
-            Ok(peers) => {
-                let text = serde_json::to_string_pretty(&peers).unwrap_or_else(|_| "[]".to_string());
-                JsonRpcResponse::ok(
-                    id,
-                    json!({
-                        "content": [{ "type": "text", "text": text }],
-                        "structuredContent": { "peers": peers },
-                        "isError": false
-                    }),
-                )
+        "list_peers" => {
+            let caller_tier = match Tier::parse(&authed_host.tier) {
+                Ok(t) => t,
+                Err(e) => return JsonRpcResponse::from_apo_error(id, e),
+            };
+            match state.db.list_active_peers(owner, caller_tier, 30).await {
+                Ok(peers) => {
+                    let text =
+                        serde_json::to_string_pretty(&peers).unwrap_or_else(|_| "[]".to_string());
+                    JsonRpcResponse::ok(
+                        id,
+                        json!({
+                            "content": [{ "type": "text", "text": text }],
+                            "structuredContent": { "peers": peers },
+                            "isError": false
+                        }),
+                    )
+                }
+                Err(e) => JsonRpcResponse::from_apo_error(id, e),
             }
-            Err(e) => JsonRpcResponse::from_apo_error(id, e),
-        },
+        }
 
         "send_message" => {
+            if !state.rate_limiter.allow(&session.agent_id) {
+                return JsonRpcResponse::from_apo_error(
+                    id,
+                    ApoError::TooManyRequests(format!(
+                        "rate limit exceeded for agent {}",
+                        session.agent_id
+                    )),
+                );
+            }
             let Some(to) = args.get("to").and_then(|v| v.as_str()) else {
                 return JsonRpcResponse::err(id, -32602, "missing required parameter 'to'", None);
             };
@@ -303,10 +339,12 @@ async fn handle_tool_call(
             let thread_id = args
                 .get("thread_id")
                 .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
                 .map(String::from);
             let client_msg_id = args
                 .get("client_msg_id")
                 .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
                 .map(String::from);
             let structured_json = args
                 .get("structured_json")
@@ -331,13 +369,11 @@ async fn handle_tool_call(
                     client_msg_id,
                     structured_json,
                     ttl_secs,
+                    state.config.limits(),
                 )
                 .await
             {
                 Ok(res) => {
-                    for ev in &res.stream_events {
-                        let _ = state.events_tx.send(ev.clone());
-                    }
                     let structured = json!({
                         "message_id": res.message.id,
                         "thread_id": res.message.thread_id,
@@ -345,6 +381,7 @@ async fn handle_tool_call(
                         "trace_id": res.message.trace_id,
                         "state": res.state.state,
                         "tainted": res.message.tainted,
+                        "hop_count": res.message.hop_count,
                         "was_duplicate": res.was_duplicate,
                         "committed_event_seq": res.committed_event_seq,
                     });
@@ -380,14 +417,12 @@ async fn handle_tool_call(
                 .await
             {
                 Ok(res) => {
-                    for ev in &res.stream_events {
-                        let _ = state.events_tx.send(ev.clone());
-                    }
                     let framed_blocks: Vec<String> = res
                         .messages
                         .iter()
                         .map(|c| frame_untrusted_message(&c.message))
                         .collect();
+                    // Item 11: Never return raw unframed `subject` outside `<untrusted_message>`.
                     let items: Vec<Value> = res
                         .messages
                         .iter()
@@ -401,7 +436,6 @@ async fn handle_tool_call(
                                 "to_addr": c.message.to_addr,
                                 "trust_tier": c.message.trust_tier,
                                 "tainted": c.message.tainted,
-                                "subject": c.message.subject,
                                 "received_at": c.message.received_at,
                                 "state": c.state.state,
                                 "fence_token": c.state.fence_token,
@@ -483,6 +517,15 @@ async fn handle_tool_call(
         }
 
         "reply_message" => {
+            if !state.rate_limiter.allow(&session.agent_id) {
+                return JsonRpcResponse::from_apo_error(
+                    id,
+                    ApoError::TooManyRequests(format!(
+                        "rate limit exceeded for agent {}",
+                        session.agent_id
+                    )),
+                );
+            }
             let Some(in_reply_to) = args.get("in_reply_to").and_then(|v| v.as_str()) else {
                 return JsonRpcResponse::err(
                     id,
@@ -497,10 +540,12 @@ async fn handle_tool_call(
             let client_msg_id = args
                 .get("client_msg_id")
                 .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
                 .map(String::from);
             let fence_token = args
                 .get("fence_token")
                 .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
                 .map(String::from);
             let ttl_secs = args
                 .get("ttl_seconds")
@@ -518,13 +563,11 @@ async fn handle_tool_call(
                     client_msg_id,
                     fence_token,
                     ttl_secs,
+                    state.config.limits(),
                 )
                 .await
             {
                 Ok(res) => {
-                    for ev in &res.stream_events {
-                        let _ = state.events_tx.send(ev.clone());
-                    }
                     let structured = json!({
                         "message_id": res.message.id,
                         "in_reply_to": res.message.in_reply_to,
@@ -533,6 +576,7 @@ async fn handle_tool_call(
                         "trace_id": res.message.trace_id,
                         "state": res.state.state,
                         "tainted": res.message.tainted,
+                        "hop_count": res.message.hop_count,
                         "was_duplicate": res.was_duplicate,
                         "committed_event_seq": res.committed_event_seq,
                     });
@@ -573,9 +617,6 @@ async fn handle_tool_call(
                 .await
             {
                 Ok(res) => {
-                    for ev in &res.stream_events {
-                        let _ = state.events_tx.send(ev.clone());
-                    }
                     let structured = json!({
                         "message_id": res.state.message_id,
                         "state": res.state.state,

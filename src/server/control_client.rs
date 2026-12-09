@@ -87,14 +87,20 @@ where
     }
 
     let mut body = resp.into_body();
-    let mut buf = String::new();
+    let mut raw_buf: Vec<u8> = Vec::new();
     while let Some(frame_res) = body.frame().await {
         let frame = frame_res?;
         if let Ok(data) = frame.into_data() {
-            buf.push_str(&String::from_utf8_lossy(&data));
-            while let Some(pos) = buf.find('\n') {
-                let line = buf[..pos].trim_end_matches('\r').to_string();
-                buf.drain(..=pos);
+            raw_buf.extend_from_slice(&data);
+            while let Some(pos) = raw_buf.iter().position(|&b| b == b'\n') {
+                let mut line_bytes: Vec<u8> = raw_buf.drain(..=pos).collect();
+                if line_bytes.ends_with(b"\n") {
+                    line_bytes.pop();
+                }
+                if line_bytes.ends_with(b"\r") {
+                    line_bytes.pop();
+                }
+                let line = String::from_utf8_lossy(&line_bytes);
                 if !on_line(&line) {
                     return Ok(());
                 }

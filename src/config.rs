@@ -113,7 +113,9 @@ impl HostConfig {
             std::fs::create_dir_all(parent)?;
         }
         let body = toml::to_string_pretty(self)?;
-        std::fs::write(path, body)?;
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, body)?;
+        std::fs::rename(&tmp, path)?;
         Ok(())
     }
 
@@ -133,6 +135,26 @@ impl HostConfig {
     }
 }
 
+/// Broker safety limits (ceilings, queue depth, rate limit).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct BrokerLimits {
+    pub max_hop_count: i64,
+    pub max_turn_count: i64,
+    pub max_mailbox_queue_depth: i64,
+    pub rate_limit_per_min: u32,
+}
+
+impl Default for BrokerLimits {
+    fn default() -> Self {
+        Self {
+            max_hop_count: default_max_hop_count(),
+            max_turn_count: default_max_turn_count(),
+            max_mailbox_queue_depth: default_max_mailbox_queue_depth(),
+            rate_limit_per_min: default_rate_limit_per_min(),
+        }
+    }
+}
+
 /// Hub-side configuration (`<data_dir>/hub.toml`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HubConfig {
@@ -149,6 +171,14 @@ pub struct HubConfig {
     pub lease_ttl_secs: i64,
     #[serde(default = "default_msg_ttl_secs")]
     pub default_msg_ttl_secs: i64,
+    #[serde(default = "default_max_hop_count")]
+    pub max_hop_count: i64,
+    #[serde(default = "default_max_turn_count")]
+    pub max_turn_count: i64,
+    #[serde(default = "default_max_mailbox_queue_depth")]
+    pub max_mailbox_queue_depth: i64,
+    #[serde(default = "default_rate_limit_per_min")]
+    pub rate_limit_per_min: u32,
 }
 
 fn default_bind() -> String {
@@ -163,7 +193,32 @@ fn default_msg_ttl_secs() -> i64 {
     86400
 }
 
+fn default_max_hop_count() -> i64 {
+    3
+}
+
+fn default_max_turn_count() -> i64 {
+    30
+}
+
+fn default_max_mailbox_queue_depth() -> i64 {
+    100
+}
+
+fn default_rate_limit_per_min() -> u32 {
+    60
+}
+
 impl HubConfig {
+    pub fn limits(&self) -> BrokerLimits {
+        BrokerLimits {
+            max_hop_count: self.max_hop_count,
+            max_turn_count: self.max_turn_count,
+            max_mailbox_queue_depth: self.max_mailbox_queue_depth,
+            rate_limit_per_min: self.rate_limit_per_min,
+        }
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("read hub config {}", path.display()))?;
@@ -177,7 +232,9 @@ impl HubConfig {
             std::fs::create_dir_all(parent)?;
         }
         let body = toml::to_string_pretty(self)?;
-        std::fs::write(path, body)?;
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, body)?;
+        std::fs::rename(&tmp, path)?;
         Ok(())
     }
 }

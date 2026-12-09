@@ -13,6 +13,15 @@ pub fn notifier_app_binary() -> PathBuf {
     notifier_app_dir().join("Contents/MacOS/apo-notifier")
 }
 
+/// Guard leading `-` in `terminal-notifier` arguments so values cannot be misinterpreted as flags.
+fn guard_leading_dash(s: &str) -> String {
+    if s.starts_with('-') {
+        format!(" {}", s)
+    } else {
+        s.to_string()
+    }
+}
+
 /// Build an argv-safe command tuple `(program, args)` for desktop notifications.
 /// Strictly zero shell interpolation (`sh -c` is never used).
 pub fn build_notification_argv(
@@ -26,9 +35,9 @@ pub fn build_notification_argv(
         "terminal_notifier" => {
             let mut args = vec![
                 "-title".to_string(),
-                title.to_string(),
+                guard_leading_dash(title),
                 "-message".to_string(),
-                message.to_string(),
+                guard_leading_dash(message),
             ];
             if let Some(u) = url {
                 args.push("-open".to_string());
@@ -61,11 +70,11 @@ pub fn build_notification_argv(
     }
 }
 
-/// Argv-parameterized `osascript` invocation — user/static strings passed strictly via `argv`,
+/// Argv-parameterized `/usr/bin/osascript` invocation — strings passed strictly via `argv`,
 /// never interpolated into AppleScript source.
 pub fn build_osascript_argv(title: &str, message: &str) -> (String, Vec<String>) {
     (
-        "osascript".to_string(),
+        "/usr/bin/osascript".to_string(),
         vec![
             "-e".to_string(),
             "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run"

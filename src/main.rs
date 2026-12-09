@@ -1,9 +1,12 @@
 use anyhow::{anyhow, Context, Result};
 use apo::config::{
-    default_apo_home, default_host_config_path, default_hub_dir, expand_tilde, HostConfig,
-    HubConfig,
+    default_apo_home, default_host_config_path, default_hub_dir, expand_tilde, BrokerLimits,
+    HostConfig, HubConfig,
 };
-use apo::crypto::{generate_token, set_dir_mode_0700, set_file_mode_0600, sha256_hex, KeyPair};
+use apo::crypto::{
+    format_utc_rfc3339, generate_token, set_dir_mode_0700, sha256_hex, write_secret_file_0600,
+    KeyPair,
+};
 use apo::db::Database;
 use apo::hooks::antigravity::handle_antigravity_hook;
 use apo::hooks::claude::handle_claude_hook;
@@ -19,7 +22,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use futures_util::StreamExt;
 use http::Method;
 use serde_json::{json, Value};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -202,7 +205,7 @@ enum AuditCommands {
 fn main() {
     let cli = Cli::parse();
 
-    // Fast synchronous path for `apo hook`: zero tokio startup overhead, strictly fail-open (<5ms).
+    // Fast synchronous path for `apo hook`: zero tokio startup overhead, strictly fail-open.
     if let Commands::Hook {
         runtime,
         event,
@@ -355,6 +358,19 @@ async fn run_async(cmd: Commands) -> Result<()> {
     }
 }
 
+/// Percent-encode a single URL path segment (RFC 3986 unreserved characters kept raw).
+fn percent_encode_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
 fn cmd_init(
     owner: String,
     public_authority: String,
@@ -384,11 +400,11 @@ fn cmd_init(
         std::fs::read_to_string(&control_token_path)?.trim().to_string()
     } else {
         let tok = generate_token("apo_ctrl");
-        std::fs::write(&control_token_path, format!("{}\n", tok))?;
-        set_file_mode_0600(&control_token_path)?;
+        write_secret_file_0600(&control_token_path, format!("{}\n", tok).as_bytes())?;
         tok
     };
 
+    let defaults = BrokerLimits::default();
     let config = HubConfig {
         owner: owner.clone(),
         public_authority: public_authority.to_ascii_lowercase(),
@@ -400,6 +416,10 @@ fn cmd_init(
         checkpoint_path: checkpoint_path.to_string_lossy().to_string(),
         lease_ttl_secs: 300,
         default_msg_ttl_secs: 86400,
+        max_hop_count: defaults.max_hop_count,
+        max_turn_count: defaults.max_turn_count,
+        max_mailbox_queue_depth: defaults.max_mailbox_queue_depth,
+        rate_limit_per_min: defaults.rate_limit_per_min,
     };
     config.save(&hub_config_path)?;
 
@@ -435,7 +455,7 @@ fn cmd_enroll(
     let dir = data_dir.unwrap_or_else(default_hub_dir);
     let cfg = HubConfig::load(&dir.join("hub.toml"))?;
     let parsed_tier = Tier::parse(&tier).map_err(|e| anyhow!("{}", e))?;
-    let expires_at = expires_days.map(|d| (Utc::now() + Duration::days(d)).to_rfc3339());
+    let expires_at = expires_days.map(|d| format_utc_rfc3339(Utc::now() + Duration::days(d)));
 
     let db = Database::open(Path::new(&cfg.db_path))?;
     let (host, raw_token) = db
@@ -521,19 +541,52 @@ async fn cmd_install(
     Ok(())
 }
 
+#[cfg(unix)]
+fn check_file_mode_0600(label: &str, path: &Path, failures: &mut usize) {
+    use std::os::unix::fs::PermissionsExt;
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            let mode = meta.permissions().mode() & 0o777;
+            if mode == 0o600 {
+                println!("  [PASS] {} mode 0600: {}", label, path.display());
+            } else {
+                println!(
+                    "  [FAIL] {} mode is {:o} (expected 0600): {}",
+                    label,
+                    mode,
+                    path.display()
+                );
+                *failures += 1;
+            }
+        }
+        Err(_) => {
+            println!("  [FAIL] {} missing: {}", label, path.display());
+            *failures += 1;
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn check_file_mode_0600(label: &str, path: &Path, failures: &mut usize) {
+    if path.exists() {
+        println!("  [PASS] {} exists: {}", label, path.display());
+    } else {
+        println!("  [FAIL] {} missing: {}", label, path.display());
+        *failures += 1;
+    }
+}
+
 async fn cmd_doctor(config: Option<PathBuf>, data_dir: Option<PathBuf>) -> Result<()> {
     println!("APO Doctor:");
+    let mut failures = 0usize;
+
     let cfg_path = config.unwrap_or_else(default_host_config_path);
     if cfg_path.exists() {
         match HostConfig::load(&cfg_path) {
             Ok(cfg) => {
                 println!("  [PASS] host config loaded: {}", cfg_path.display());
                 let token_path = expand_tilde(&cfg.hub.host_token_file);
-                if token_path.exists() {
-                    println!("  [PASS] host token exists: {}", token_path.display());
-                } else {
-                    println!("  [FAIL] host token missing: {}", token_path.display());
-                }
+                check_file_mode_0600("host token", &token_path, &mut failures);
 
                 // Check hub healthz
                 let health_url = format!("{}/healthz", cfg.hub.url.trim_end_matches('/'));
@@ -571,10 +624,41 @@ async fn cmd_doctor(config: Option<PathBuf>, data_dir: Option<PathBuf>) -> Resul
                     }
                 }
             }
-            Err(e) => println!("  [FAIL] host config invalid: {}", e),
+            Err(e) => {
+                println!("  [FAIL] host config invalid: {}", e);
+                failures += 1;
+            }
         }
     } else {
         println!("  [WARN] host config not found at {}", cfg_path.display());
+    }
+
+    // Check hook wiring files in HOME
+    let user_home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir);
+    if let Some(home) = user_home {
+        for (label, rel) in [
+            ("Claude settings", ".claude/settings.json"),
+            ("Antigravity hooks", ".gemini/config/hooks.json"),
+            ("Antigravity MCP config", ".gemini/config/mcp_config.json"),
+        ] {
+            let p = home.join(rel);
+            if p.exists() {
+                match std::fs::read_to_string(&p)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                {
+                    Some(_) => println!("  [PASS] {} valid JSON: {}", label, p.display()),
+                    None => {
+                        println!("  [FAIL] {} invalid JSON: {}", label, p.display());
+                        failures += 1;
+                    }
+                }
+            } else {
+                println!("  [WARN] {} not found: {}", label, p.display());
+            }
+        }
     }
 
     // Check hub directory if present
@@ -590,27 +674,54 @@ async fn cmd_doctor(config: Option<PathBuf>, data_dir: Option<PathBuf>) -> Resul
                     println!("  [PASS] hub data dir mode 0700: {}", hub_dir.display());
                 } else {
                     println!(
-                        "  [WARN] hub data dir mode is {:o} (recommended 0700): {}",
+                        "  [FAIL] hub data dir mode is {:o} (expected 0700): {}",
                         mode,
                         hub_dir.display()
                     );
+                    failures += 1;
                 }
             }
         }
         if let Ok(hub_cfg) = HubConfig::load(&hub_toml) {
-            if let Ok(db) = Database::open(Path::new(&hub_cfg.db_path)) {
-                let cp = PathBuf::from(&hub_cfg.checkpoint_path);
-                if let Ok(report) = db.verify_audit_sync(Some(&cp)) {
-                    if report.valid {
-                        println!(
-                            "  [PASS] audit chain valid ({} events, {} checkpoints)",
-                            report.total_events, report.checkpoints_verified
-                        );
-                    } else {
-                        println!("  [FAIL] audit chain errors: {:?}", report.errors);
+            check_file_mode_0600("hub key", Path::new(&hub_cfg.key_path), &mut failures);
+            check_file_mode_0600("hub db", Path::new(&hub_cfg.db_path), &mut failures);
+            let ctrl_tok = hub_dir.join("control.token");
+            if ctrl_tok.exists() {
+                check_file_mode_0600("control token", &ctrl_tok, &mut failures);
+            }
+
+            match (
+                Database::open(Path::new(&hub_cfg.db_path)),
+                KeyPair::load_from_path(Path::new(&hub_cfg.key_path)),
+            ) {
+                (Ok(db), Ok(kp)) => {
+                    let cp = PathBuf::from(&hub_cfg.checkpoint_path);
+                    let pinned_pub = kp.public_hex();
+                    match db.verify_audit_sync(Some(&cp), Some(&pinned_pub)) {
+                        Ok(report) if report.valid => {
+                            println!(
+                                "  [PASS] audit chain valid ({} events, {} checkpoints)",
+                                report.total_events, report.checkpoints_verified
+                            );
+                        }
+                        Ok(report) => {
+                            println!("  [FAIL] audit chain errors: {:?}", report.errors);
+                            failures += 1;
+                        }
+                        Err(e) => {
+                            println!("  [FAIL] audit verification error: {}", e);
+                            failures += 1;
+                        }
                     }
                 }
+                _ => {
+                    println!("  [FAIL] could not open hub DB or Ed25519 key");
+                    failures += 1;
+                }
             }
+        } else {
+            println!("  [FAIL] hub.toml invalid: {}", hub_toml.display());
+            failures += 1;
         }
     }
 
@@ -627,7 +738,11 @@ async fn cmd_doctor(config: Option<PathBuf>, data_dir: Option<PathBuf>) -> Resul
                     println!("  [PASS] APO Notifier.app signed: {}", app.display());
                 }
                 _ => {
-                    println!("  [WARN] APO Notifier.app signature check failed: {}", app.display());
+                    println!(
+                        "  [FAIL] APO Notifier.app signature check failed: {}",
+                        app.display()
+                    );
+                    failures += 1;
                 }
             }
         } else {
@@ -635,6 +750,9 @@ async fn cmd_doctor(config: Option<PathBuf>, data_dir: Option<PathBuf>) -> Resul
         }
     }
 
+    if failures > 0 {
+        return Err(anyhow!("apo doctor detected {} failure(s)", failures));
+    }
     Ok(())
 }
 
@@ -733,7 +851,7 @@ async fn cmd_resume(
     hub_url: Option<String>,
     control_token: Option<String>,
 ) -> Result<()> {
-    let path = format!("/v1/control/halts/{}", scope);
+    let path = format!("/v1/control/halts/{}", percent_encode_segment(&scope));
     let res = call_control_plane(
         Method::DELETE,
         &path,
@@ -772,7 +890,7 @@ async fn cmd_trace(
     control_token: Option<String>,
     as_json: bool,
 ) -> Result<()> {
-    let path = format!("/v1/control/trace/{}", msg_id);
+    let path = format!("/v1/control/trace/{}", percent_encode_segment(&msg_id));
     let bundle_val = match call_control_plane(
         Method::GET,
         &path,
@@ -841,14 +959,39 @@ async fn cmd_trace(
     println!("  audit_events:");
     if let Some(arr) = bundle_val["audit_events"].as_array() {
         for a in arr {
+            let hash_s = a["event_hash"].as_str().unwrap_or("");
+            let hash_prefix: String = hash_s.chars().take(12).collect();
             println!(
                 "    [seq={}] {} by {} hash={}.. @ {}",
                 a["seq"],
                 a["event_type"].as_str().unwrap_or(""),
                 a["actor"].as_str().unwrap_or(""),
-                &a["event_hash"].as_str().unwrap_or("")[..12.min(a["event_hash"].as_str().unwrap_or("").len())],
+                hash_prefix,
                 a["ts"].as_str().unwrap_or("")
             );
+        }
+    }
+    Ok(())
+}
+
+/// Stream HTTP SSE response buffering raw bytes until `\n` before UTF-8 decoding and flushing stdout.
+async fn stream_http_sse_to_stdout(resp: reqwest::Response) -> Result<()> {
+    let mut stream = resp.bytes_stream();
+    let mut raw_buf: Vec<u8> = Vec::new();
+    let mut stdout = std::io::stdout();
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk?;
+        raw_buf.extend_from_slice(&bytes);
+        while let Some(pos) = raw_buf.iter().position(|&b| b == b'\n') {
+            let mut line_bytes: Vec<u8> = raw_buf.drain(..=pos).collect();
+            if line_bytes.ends_with(b"\n") {
+                line_bytes.pop();
+            }
+            if line_bytes.ends_with(b"\r") {
+                line_bytes.pop();
+            }
+            writeln!(stdout, "{}", String::from_utf8_lossy(&line_bytes))?;
+            stdout.flush()?;
         }
     }
     Ok(())
@@ -879,12 +1022,7 @@ async fn cmd_tail(
         if !resp.status().is_success() {
             return Err(anyhow!("tail /v1/host/events failed: {}", resp.status()));
         }
-        let mut stream = resp.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let bytes = chunk?;
-            print!("{}", String::from_utf8_lossy(&bytes));
-        }
-        return Ok(());
+        return stream_http_sse_to_stdout(resp).await;
     }
 
     if let Some(url) = hub_url {
@@ -904,18 +1042,15 @@ async fn cmd_tail(
         if !resp.status().is_success() {
             return Err(anyhow!("tail /v1/control/events failed: {}", resp.status()));
         }
-        let mut stream = resp.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let bytes = chunk?;
-            print!("{}", String::from_utf8_lossy(&bytes));
-        }
-        return Ok(());
+        return stream_http_sse_to_stdout(resp).await;
     }
 
     let dir = data_dir.unwrap_or_else(default_hub_dir);
     let sock = dir.join("control.sock");
+    let mut stdout = std::io::stdout();
     unix_control_sse(&sock, "/v1/control/events", last_event_id, |line| {
-        println!("{}", line);
+        let _ = writeln!(stdout, "{}", line);
+        let _ = stdout.flush();
         true
     })
     .await
@@ -924,10 +1059,12 @@ async fn cmd_tail(
 fn cmd_audit_verify(data_dir: Option<PathBuf>, as_json: bool) -> Result<()> {
     let dir = data_dir.unwrap_or_else(default_hub_dir);
     let cfg = HubConfig::load(&dir.join("hub.toml"))?;
+    let keypair = KeyPair::load_from_path(Path::new(&cfg.key_path))?;
+    let pinned_pub = keypair.public_hex();
     let db = Database::open(Path::new(&cfg.db_path))?;
     let cp_path = PathBuf::from(&cfg.checkpoint_path);
     let report = db
-        .verify_audit_sync(Some(&cp_path))
+        .verify_audit_sync(Some(&cp_path), Some(&pinned_pub))
         .map_err(|e| anyhow!("{}", e))?;
 
     if as_json {

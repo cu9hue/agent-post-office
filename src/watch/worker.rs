@@ -6,7 +6,7 @@ use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Exclusive non-blocking `flock` guard. Releases the lock on Drop.
 pub struct FlockGuard {
@@ -52,7 +52,11 @@ impl Drop for FlockGuard {
 
 /// Try to wake a dedicated headless worker under an exclusive `flock`.
 /// Returns `Ok(true)` if the worker was launched, `Ok(false)` if another run already holds the lock.
-pub fn try_wake_worker_sync(worker: &HeadlessWorkerConfig) -> Result<bool> {
+/// `on_exit` is invoked after the child exits and the `flock` has been released.
+pub fn try_wake_worker_with_hook<F>(worker: &HeadlessWorkerConfig, on_exit: F) -> Result<bool>
+where
+    F: FnOnce() + Send + 'static,
+{
     if worker.command.is_empty() {
         return Err(anyhow!(
             "headless worker '{}' has empty command",
@@ -80,21 +84,36 @@ pub fn try_wake_worker_sync(worker: &HeadlessWorkerConfig) -> Result<bool> {
     std::thread::Builder::new()
         .name(format!("apo-worker-{}", agent_id))
         .spawn(move || {
-            let _guard = guard; // hold flock until child exits
             match child.wait() {
                 Ok(status) => tracing::info!("headless worker '{}' exited: {}", agent_id, status),
                 Err(e) => tracing::warn!("headless worker '{}' wait error: {}", agent_id, e),
             }
+            drop(guard); // release flock BEFORE firing on_exit follow-up wake
+            on_exit();
         })?;
 
     Ok(true)
 }
 
-/// Debounced scheduler for headless workers configured in `~/.apo/config.toml`.
+pub fn try_wake_worker_sync(worker: &HeadlessWorkerConfig) -> Result<bool> {
+    try_wake_worker_with_hook(worker, || {})
+}
+
+#[derive(Debug, Default)]
+struct WorkerSlot {
+    running: bool,
+    dirty: bool,
+    generation: u64,
+    first_pending_at: Option<Instant>,
+}
+
+/// Debounced, starvation-free scheduler for headless workers configured in `~/.apo/config.toml` (Item 16).
+/// - Arrivals while a worker is running set `dirty = true`, triggering a follow-up wake upon exit.
+/// - Debounce is bounded by a max-wait deadline (`debounce_ms * 3`) so continuous traffic never starves execution.
 #[derive(Clone)]
 pub struct WorkerScheduler {
     workers: Arc<HashMap<String, HeadlessWorkerConfig>>,
-    pending: Arc<Mutex<HashMap<String, u64>>>,
+    slots: Arc<Mutex<HashMap<String, WorkerSlot>>>,
 }
 
 impl WorkerScheduler {
@@ -105,7 +124,7 @@ impl WorkerScheduler {
         }
         Self {
             workers: Arc::new(map),
-            pending: Arc::new(Mutex::new(HashMap::new())),
+            slots: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -118,28 +137,107 @@ impl WorkerScheduler {
         let Some(cfg) = self.workers.get(agent_id).cloned() else {
             return;
         };
-        let gen_id = {
-            let mut map = self.pending.lock().unwrap();
-            let entry = map.entry(agent_id.to_string()).or_insert(0);
-            *entry += 1;
-            *entry
+
+        let now = Instant::now();
+        let max_wait = Duration::from_millis(cfg.debounce_ms.saturating_mul(3).max(cfg.debounce_ms));
+        let debounce = Duration::from_millis(cfg.debounce_ms);
+
+        let (gen_id, sleep_dur, already_running) = {
+            let mut map = self.slots.lock().unwrap();
+            let slot = map.entry(agent_id.to_string()).or_default();
+            if slot.running {
+                slot.dirty = true;
+                (slot.generation, Duration::ZERO, true)
+            } else {
+                slot.generation += 1;
+                let first = *slot.first_pending_at.get_or_insert(now);
+                let deadline = first + max_wait;
+                let desired = now + debounce;
+                let target = desired.min(deadline);
+                let dur = target.saturating_duration_since(now);
+                (slot.generation, dur, false)
+            }
         };
-        let pending = self.pending.clone();
+
+        if already_running {
+            return;
+        }
+
+        let scheduler = self.clone();
         let id = agent_id.to_string();
+        let handle = tokio::runtime::Handle::current();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(cfg.debounce_ms)).await;
-            let should_run = {
-                let map = pending.lock().unwrap();
-                map.get(&id).copied() == Some(gen_id)
+            if !sleep_dur.is_zero() {
+                tokio::time::sleep(sleep_dur).await;
+            }
+            let should_launch = {
+                let mut map = scheduler.slots.lock().unwrap();
+                let slot = map.entry(id.clone()).or_default();
+                let past_deadline = slot
+                    .first_pending_at
+                    .is_some_and(|first| Instant::now() >= first + max_wait);
+                if !slot.running && (slot.generation == gen_id || past_deadline) {
+                    slot.running = true;
+                    slot.dirty = false;
+                    slot.first_pending_at = None;
+                    true
+                } else {
+                    false
+                }
             };
-            if should_run {
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Err(e) = try_wake_worker_sync(&cfg) {
-                        tracing::warn!("failed waking headless worker '{}': {}", cfg.agent_id, e);
-                    }
-                })
-                .await;
+
+            if should_launch {
+                scheduler.launch_worker(cfg, handle).await;
             }
         });
+    }
+
+    async fn launch_worker(&self, cfg: HeadlessWorkerConfig, handle: tokio::runtime::Handle) {
+        let scheduler = self.clone();
+        let id = cfg.agent_id.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let sched_exit = scheduler.clone();
+            let id_exit = id.clone();
+            let handle_exit = handle.clone();
+            let launched = try_wake_worker_with_hook(&cfg, move || {
+                let needs_rewake = {
+                    let mut map = sched_exit.slots.lock().unwrap();
+                    let slot = map.entry(id_exit.clone()).or_default();
+                    slot.running = false;
+                    let dirty = slot.dirty;
+                    slot.dirty = false;
+                    dirty
+                };
+                if needs_rewake {
+                    let sched_next = sched_exit.clone();
+                    let id_next = id_exit.clone();
+                    handle_exit.spawn(async move {
+                        sched_next.schedule_wake(&id_next);
+                    });
+                }
+            });
+            match launched {
+                Ok(true) => Ok(()),
+                Ok(false) => {
+                    // External process held flock: mark not running and retry shortly if dirty
+                    let mut map = scheduler.slots.lock().unwrap();
+                    let slot = map.entry(id.clone()).or_default();
+                    slot.running = false;
+                    slot.dirty = true;
+                    Ok(())
+                }
+                Err(e) => {
+                    let mut map = scheduler.slots.lock().unwrap();
+                    let slot = map.entry(id.clone()).or_default();
+                    slot.running = false;
+                    Err(e)
+                }
+            }
+        })
+        .await;
+
+        if let Ok(Err(e)) = res {
+            tracing::warn!("failed waking headless worker: {}", e);
+        }
     }
 }

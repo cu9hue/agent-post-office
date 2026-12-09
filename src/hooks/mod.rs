@@ -67,8 +67,9 @@ pub fn detect_git_branch(cwd: Option<&str>) -> Option<String> {
             if let Some(branch) = trimmed.strip_prefix("ref: refs/heads/") {
                 return Some(branch.to_string());
             }
-            if trimmed.len() >= 7 {
-                return Some(trimmed[..7].to_string());
+            let short: String = trimmed.chars().take(7).collect();
+            if short.len() >= 7 {
+                return Some(short);
             }
         }
         return None;

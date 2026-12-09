@@ -118,12 +118,8 @@ pub fn handle_antigravity_hook(
         }
 
         "Stop" => {
-            // Refresh git_branch & last_seen_at throttled to >=30s
-            let _ = lazy_upsert(sock_path, "antigravity", conv_id, cwd, 30);
-
-            // Strict RFC-0001 Section 9.3 Stop guard:
-            // ONLY nudge when terminationReason == "NO_TOOL_CALL" && fullyIdle == true && !continuationActive.
-            // Never hijack USER_CANCELED or errors; when continuationActive == true, leave watermark unlatched!
+            // Item 5: Strictly check Stop guards BEFORE any watch.sock RPC so USER_CANCELED /
+            // Ctrl+C / non-idle / continuationActive returns immediately with zero IPC!
             let termination_reason = input
                 .get("terminationReason")
                 .or_else(|| input.get("termination_reason"))
@@ -143,6 +139,9 @@ pub fn handle_antigravity_hook(
             if termination_reason != "NO_TOOL_CALL" || !fully_idle || continuation_active {
                 return json!({});
             }
+
+            // Refresh git_branch & last_seen_at throttled to >=30s (non-blocking when cached)
+            let _ = lazy_upsert(sock_path, "antigravity", conv_id, cwd, 30);
 
             let Some((unread, should_nudge)) =
                 query_check_and_latch(sock_path, "antigravity", conv_id, true)

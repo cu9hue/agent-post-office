@@ -113,12 +113,13 @@ pub fn handle_claude_hook(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
 
-            // Refresh git_branch & last_seen_at throttled to >=30s
-            let _ = lazy_upsert(sock_path, "claude", session_id, cwd, 30);
-
+            // Item 5: Check Stop guard BEFORE any watch.sock RPC!
             if stop_hook_active {
                 return json!({});
             }
+
+            // Refresh git_branch & last_seen_at throttled to >=30s (non-blocking when cached)
+            let _ = lazy_upsert(sock_path, "claude", session_id, cwd, 30);
 
             let Some((unread, should_nudge)) =
                 query_check_and_latch(sock_path, "claude", session_id, true)

@@ -13,6 +13,10 @@ pub enum ApoError {
     Conflict(String),
     #[error("halted ({scope}): {reason}")]
     Halted { scope: String, reason: String },
+    #[error("too many requests: {0}")]
+    TooManyRequests(String),
+    #[error("service unavailable: {0}")]
+    ServiceUnavailable(String),
     #[error("bad request: {0}")]
     BadRequest(String),
     #[error("internal error: {0}")]
@@ -141,6 +145,13 @@ pub struct StreamEvent {
     pub target_host_id: Option<String>,
     pub target_agent_id: Option<String>,
     pub payload_json: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamReplaySnapshot {
+    pub min_retained_event_seq: i64,
+    pub needs_resync: bool,
+    pub events: Vec<StreamEvent>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

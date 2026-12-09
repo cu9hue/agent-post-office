@@ -5,23 +5,28 @@ pub mod state;
 pub mod worker;
 
 use crate::config::HostConfig;
-use crate::crypto::set_file_mode_0600;
+use crate::crypto::{set_dir_mode_0700, set_file_mode_0600};
 use crate::db::models::{AgentInboxSummary, StreamEvent};
 use crate::server::UpsertSessionResponse;
 use crate::watch::notify::send_notification;
 use crate::watch::state::WatchState;
-use crate::watch::worker::WorkerScheduler;
-use anyhow::{Context, Result};
+use crate::watch::worker::{FlockGuard, WorkerScheduler};
+use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
 use futures_util::StreamExt;
+use rand::Rng;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
+
+const MAX_WATCH_SOCK_REQUEST_BYTES: u64 = 64 * 1024;
+const WATCH_SOCK_READ_TIMEOUT: Duration = Duration::from_millis(100);
+const MIN_HEALTHY_SSE_DURATION: Duration = Duration::from_secs(10);
 
 struct WatchContext {
     config: HostConfig,
@@ -36,6 +41,7 @@ struct WatchContext {
 pub struct RunningWatch {
     pub sock_path: PathBuf,
     pub state: WatchState,
+    _daemon_lock: FlockGuard,
     shutdown_tx: Option<watch::Sender<bool>>,
 }
 
@@ -77,9 +83,15 @@ pub async fn start_watch(config: HostConfig) -> Result<RunningWatch> {
     });
 
     let sock_path = config.watch_socket_path();
+    // Item 17: Enforce 0700 on parent dir and acquire exclusive daemon `watch.lock` BEFORE unlinking!
     if let Some(parent) = sock_path.parent() {
         std::fs::create_dir_all(parent)?;
+        set_dir_mode_0700(parent)?;
     }
+    let lock_path = sock_path.with_extension("lock");
+    let daemon_lock = FlockGuard::try_acquire(&lock_path)?
+        .ok_or_else(|| anyhow!("another apo watch instance already holds {}", lock_path.display()))?;
+
     if sock_path.exists() {
         let _ = std::fs::remove_file(&sock_path);
     }
@@ -90,7 +102,7 @@ pub async fn start_watch(config: HostConfig) -> Result<RunningWatch> {
     let (shutdown_tx, mut shutdown_rx_sock) = watch::channel(false);
     let mut shutdown_rx_sse = shutdown_tx.subscribe();
 
-    // Task 1: 1-line NDJSON watch.sock RPC server
+    // Task 1: 1-line NDJSON watch.sock RPC server (bounded 64 KiB read + 100ms timeout)
     let ctx_sock = ctx.clone();
     let sock_cleanup = sock_path.clone();
     tokio::spawn(async move {
@@ -109,7 +121,7 @@ pub async fn start_watch(config: HostConfig) -> Result<RunningWatch> {
         let _ = std::fs::remove_file(&sock_cleanup);
     });
 
-    // Task 2: Authenticated /v1/host/events SSE consumer with Last-Event-ID & resync
+    // Task 2: Authenticated /v1/host/events SSE consumer with Last-Event-ID, resync, and backoff+jitter
     let ctx_sse = ctx.clone();
     tokio::spawn(async move {
         let mut backoff = Duration::from_millis(250);
@@ -117,25 +129,33 @@ pub async fn start_watch(config: HostConfig) -> Result<RunningWatch> {
             if *shutdown_rx_sse.borrow() {
                 break;
             }
-            // Reconcile inbox summary before/on reconnect so watermarks are accurate.
             let _ = reconcile_inbox_summary(&ctx_sse).await;
 
+            let started = Instant::now();
             let sse_future = run_host_sse_once(&ctx_sse);
             tokio::select! {
                 _ = shutdown_rx_sse.changed() => break,
                 res = sse_future => {
-                    match res {
-                        Ok(()) => {
-                            backoff = Duration::from_millis(250);
-                        }
+                    let healthy = match res {
+                        Ok(yielded_event) => yielded_event || started.elapsed() >= MIN_HEALTHY_SSE_DURATION,
                         Err(e) => {
                             tracing::debug!("host SSE disconnected: {}", e);
-                            tokio::select! {
-                                _ = shutdown_rx_sse.changed() => break,
-                                _ = tokio::time::sleep(backoff) => {}
-                            }
-                            backoff = (backoff * 2).min(Duration::from_secs(10));
+                            false
                         }
+                    };
+                    // Item 3: Always sleep backoff + jitter even on clean Ok(()) EOF!
+                    // Reset backoff ONLY if stream yielded an event or stayed healthy >= 10s.
+                    if healthy {
+                        backoff = Duration::from_millis(250);
+                    }
+                    let jitter_ms = rand::thread_rng().gen_range(0..=(backoff.as_millis() as u64 / 4).max(1));
+                    let sleep_dur = backoff + Duration::from_millis(jitter_ms);
+                    tokio::select! {
+                        _ = shutdown_rx_sse.changed() => break,
+                        _ = tokio::time::sleep(sleep_dur) => {}
+                    }
+                    if !healthy {
+                        backoff = (backoff * 2).min(Duration::from_secs(10));
                     }
                 }
             }
@@ -145,19 +165,37 @@ pub async fn start_watch(config: HostConfig) -> Result<RunningWatch> {
     Ok(RunningWatch {
         sock_path,
         state,
+        _daemon_lock: daemon_lock,
         shutdown_tx: Some(shutdown_tx),
     })
 }
 
 async fn handle_watch_conn(ctx: Arc<WatchContext>, stream: UnixStream) -> Result<()> {
     let (reader, mut writer) = stream.into_split();
-    let mut buf_reader = BufReader::new(reader);
-    let mut line = String::new();
-    let n = buf_reader.read_line(&mut line).await?;
+    // Item 17: Bound watch.sock reads to 64 KiB and 100ms timeout.
+    let limited = reader.take(MAX_WATCH_SOCK_REQUEST_BYTES);
+    let mut buf_reader = BufReader::new(limited);
+    let mut raw_line = Vec::new();
+    let read_res = tokio::time::timeout(
+        WATCH_SOCK_READ_TIMEOUT,
+        buf_reader.read_until(b'\n', &mut raw_line),
+    )
+    .await;
+
+    let n = match read_res {
+        Ok(Ok(n)) => n,
+        _ => return Ok(()),
+    };
     if n == 0 {
         return Ok(());
     }
+    if raw_line.len() as u64 >= MAX_WATCH_SOCK_REQUEST_BYTES && !raw_line.ends_with(b"\n") {
+        let err = json!({ "ok": false, "error": "request exceeds 64 KiB limit" });
+        let _ = writer.write_all(format!("{}\n", err).as_bytes()).await;
+        return Ok(());
+    }
 
+    let line = String::from_utf8_lossy(&raw_line);
     let resp = match serde_json::from_str::<Value>(line.trim()) {
         Ok(req) => dispatch_watch_rpc(&ctx, req).await,
         Err(e) => json!({ "ok": false, "error": format!("invalid json: {}", e) }),
@@ -170,7 +208,7 @@ async fn handle_watch_conn(ctx: Arc<WatchContext>, stream: UnixStream) -> Result
     Ok(())
 }
 
-async fn dispatch_watch_rpc(ctx: &WatchContext, req: Value) -> Value {
+async fn dispatch_watch_rpc(ctx: &Arc<WatchContext>, req: Value) -> Value {
     let op = req.get("op").and_then(|v| v.as_str()).unwrap_or("");
     match op {
         "ping" => {
@@ -204,7 +242,9 @@ async fn dispatch_watch_rpc(ctx: &WatchContext, req: Value) -> Value {
             }
         }
 
-        // Lazy session upsert (cached in watch-state.db with optional throttle)
+        // Item 5: Lazy session upsert.
+        // When cached credentials exist, return IMMEDIATELY (<1ms) and fire hub refresh
+        // asynchronously in the background if throttle elapsed OR cwd/git_branch changed!
         "upsert_session" => {
             let Some(runtime) = req.get("runtime").and_then(|v| v.as_str()) else {
                 return json!({ "ok": false, "error": "missing runtime" });
@@ -234,9 +274,33 @@ async fn dispatch_watch_rpc(ctx: &WatchContext, req: Value) -> Value {
                 .flatten();
 
             if let Some(ref c) = cached {
-                if !c.session_secret.is_empty()
-                    && (throttle_secs == 0 || (now_epoch - c.last_upsert_epoch) < throttle_secs)
-                {
+                if !c.session_secret.is_empty() {
+                    let metadata_changed = (cwd.is_some() && cwd != c.last_cwd)
+                        || (git_branch.is_some() && git_branch != c.last_git_branch);
+                    let throttle_expired =
+                        throttle_secs > 0 && (now_epoch - c.last_upsert_epoch) >= throttle_secs;
+
+                    if metadata_changed || throttle_expired {
+                        let bg_ctx = ctx.clone();
+                        let rt = runtime.to_string();
+                        let sid = session_id.to_string();
+                        let bg_cwd = cwd.clone();
+                        let bg_branch = git_branch.clone();
+                        let bg_pref = preferred_agent_id.clone();
+                        tokio::spawn(async move {
+                            let _ = perform_hub_upsert(
+                                &bg_ctx,
+                                &rt,
+                                &sid,
+                                bg_cwd.as_deref(),
+                                bg_branch.as_deref(),
+                                bg_pref.as_deref(),
+                                true,
+                            )
+                            .await;
+                        });
+                    }
+
                     return json!({
                         "ok": true,
                         "agent_id": c.agent_id,
@@ -246,64 +310,25 @@ async fn dispatch_watch_rpc(ctx: &WatchContext, req: Value) -> Value {
                 }
             }
 
-            let refresh_only = cached
-                .as_ref()
-                .is_some_and(|c| !c.session_secret.is_empty());
-            let url = format!(
-                "{}/v1/host/sessions/upsert",
-                ctx.config.hub.url.trim_end_matches('/')
-            );
-            let resp = ctx
-                .http
-                .post(&url)
-                .bearer_auth(&ctx.host_token)
-                .timeout(Duration::from_secs(3))
-                .json(&json!({
-                    "runtime": runtime,
-                    "runtime_sess_id": session_id,
-                    "cwd": cwd,
-                    "git_branch": git_branch,
-                    "preferred_agent_id": preferred_agent_id,
-                    "refresh_only": refresh_only,
-                }))
-                .send()
-                .await;
-
-            match resp {
-                Ok(r) if r.status().is_success() => match r.json::<UpsertSessionResponse>().await {
-                    Ok(body) => {
-                        match ctx.state.upsert_cached_session(
-                            runtime,
-                            session_id,
-                            &body.agent_id,
-                            body.session_secret.as_deref(),
-                            now_epoch,
-                        ) {
-                            Ok(saved) => json!({
-                                "ok": true,
-                                "agent_id": saved.agent_id,
-                                "session_secret": saved.session_secret,
-                                "cached": false,
-                            }),
-                            Err(e) => json!({ "ok": false, "error": e.to_string() }),
-                        }
-                    }
-                    Err(e) => json!({ "ok": false, "error": format!("decode upsert: {}", e) }),
-                },
-                Ok(r) => json!({ "ok": false, "error": format!("hub upsert status {}", r.status()) }),
-                Err(e) => {
-                    // Fail gracefully to cached credentials if hub is temporarily unreachable
-                    if let Some(c) = cached.filter(|c| !c.session_secret.is_empty()) {
-                        json!({
-                            "ok": true,
-                            "agent_id": c.agent_id,
-                            "session_secret": c.session_secret,
-                            "cached": true,
-                        })
-                    } else {
-                        json!({ "ok": false, "error": format!("hub upsert failed: {}", e) })
-                    }
-                }
+            // First-time registration (no cached secret yet): perform hub upsert now
+            match perform_hub_upsert(
+                ctx,
+                runtime,
+                session_id,
+                cwd.as_deref(),
+                git_branch.as_deref(),
+                preferred_agent_id.as_deref(),
+                false,
+            )
+            .await
+            {
+                Ok(saved) => json!({
+                    "ok": true,
+                    "agent_id": saved.agent_id,
+                    "session_secret": saved.session_secret,
+                    "cached": false,
+                }),
+                Err(e) => json!({ "ok": false, "error": e.to_string() }),
             }
         }
 
@@ -338,6 +363,51 @@ async fn dispatch_watch_rpc(ctx: &WatchContext, req: Value) -> Value {
     }
 }
 
+async fn perform_hub_upsert(
+    ctx: &WatchContext,
+    runtime: &str,
+    session_id: &str,
+    cwd: Option<&str>,
+    git_branch: Option<&str>,
+    preferred_agent_id: Option<&str>,
+    refresh_only: bool,
+) -> Result<crate::watch::state::CachedSession> {
+    let url = format!(
+        "{}/v1/host/sessions/upsert",
+        ctx.config.hub.url.trim_end_matches('/')
+    );
+    let r = ctx
+        .http
+        .post(&url)
+        .bearer_auth(&ctx.host_token)
+        .timeout(Duration::from_secs(3))
+        .json(&json!({
+            "runtime": runtime,
+            "runtime_sess_id": session_id,
+            "cwd": cwd,
+            "git_branch": git_branch,
+            "preferred_agent_id": preferred_agent_id,
+            "refresh_only": refresh_only,
+        }))
+        .send()
+        .await
+        .context("hub upsert request failed")?;
+    if !r.status().is_success() {
+        anyhow::bail!("hub upsert status {}", r.status());
+    }
+    let body: UpsertSessionResponse = r.json().await.context("decode hub upsert")?;
+    let now_epoch = Utc::now().timestamp();
+    ctx.state.upsert_cached_session(
+        runtime,
+        session_id,
+        &body.agent_id,
+        body.session_secret.as_deref(),
+        now_epoch,
+        cwd,
+        git_branch,
+    )
+}
+
 #[derive(Debug, Deserialize)]
 struct InboxSummaryResponse {
     current_event_seq: i64,
@@ -357,7 +427,7 @@ async fn reconcile_inbox_summary(ctx: &WatchContext) -> Result<()> {
         .send()
         .await?;
     if !resp.status().is_success() {
-        return Ok(());
+        anyhow::bail!("inbox summary status {}", resp.status());
     }
     let summary: InboxSummaryResponse = resp.json().await?;
     for a in summary.agents {
@@ -369,7 +439,12 @@ async fn reconcile_inbox_summary(ctx: &WatchContext) -> Result<()> {
             } else {
                 None
             },
+            summary.current_event_seq,
         );
+        // Item 4: Schedule headless worker wakes during reconcile when unread_count > 0!
+        if a.unread_count > 0 && ctx.workers.is_headless_worker(&a.agent_id) {
+            ctx.workers.schedule_wake(&a.agent_id);
+        }
     }
     let next = ctx
         .state
@@ -378,7 +453,9 @@ async fn reconcile_inbox_summary(ctx: &WatchContext) -> Result<()> {
     Ok(())
 }
 
-async fn run_host_sse_once(ctx: &WatchContext) -> Result<()> {
+/// Consume `/v1/host/events` until EOF, error, or `resync_required`.
+/// Returns `Ok(yielded_any_event)` so the caller can decide backoff reset cleanly.
+async fn run_host_sse_once(ctx: &WatchContext) -> Result<bool> {
     let last_seq = ctx.state.get_last_event_seq().unwrap_or(0);
     let url = format!(
         "{}/v1/host/events",
@@ -399,25 +476,38 @@ async fn run_host_sse_once(ctx: &WatchContext) -> Result<()> {
     }
 
     let mut stream = resp.bytes_stream();
-    let mut buf = String::new();
+    // Item 17: Buffer raw bytes until `\n` before UTF-8 decoding (prevents split multi-byte corruption).
+    let mut raw_buf: Vec<u8> = Vec::new();
     let mut event_name = String::new();
     let mut event_id: Option<i64> = None;
     let mut data_lines: Vec<String> = Vec::new();
+    let mut yielded_any = false;
 
     while let Some(chunk) = stream.next().await {
         let bytes = chunk?;
-        buf.push_str(&String::from_utf8_lossy(&bytes));
-        while let Some(pos) = buf.find('\n') {
-            let raw_line = buf[..pos].trim_end_matches('\r').to_string();
-            buf.drain(..=pos);
+        raw_buf.extend_from_slice(&bytes);
+        while let Some(pos) = raw_buf.iter().position(|&b| b == b'\n') {
+            let mut line_bytes: Vec<u8> = raw_buf.drain(..=pos).collect();
+            if line_bytes.ends_with(b"\n") {
+                line_bytes.pop();
+            }
+            if line_bytes.ends_with(b"\r") {
+                line_bytes.pop();
+            }
+            let raw_line = String::from_utf8_lossy(&line_bytes).into_owned();
 
             if raw_line.is_empty() {
                 if !data_lines.is_empty() || !event_name.is_empty() {
                     let data = data_lines.join("\n");
-                    process_sse_frame(ctx, &event_name, event_id, &data).await;
+                    yielded_any = true;
+                    let should_reconnect =
+                        process_sse_frame(ctx, &event_name, event_id, &data).await?;
                     event_name.clear();
                     event_id = None;
                     data_lines.clear();
+                    if should_reconnect {
+                        return Ok(yielded_any);
+                    }
                 }
                 continue;
             }
@@ -433,23 +523,25 @@ async fn run_host_sse_once(ctx: &WatchContext) -> Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(yielded_any)
 }
 
+/// Process a single SSE frame. Returns `Ok(true)` if the stream should reconnect (e.g. after `resync_required`).
 async fn process_sse_frame(
     ctx: &WatchContext,
     event_name: &str,
     _event_id: Option<i64>,
     data: &str,
-) {
+) -> Result<bool> {
+    // Item 4: Propagate errors on `resync_required` and break/reconnect cleanly after reconciling!
     if event_name == "resync_required" {
-        tracing::warn!("SSE resync_required received; reconciling inbox summary");
-        let _ = reconcile_inbox_summary(ctx).await;
-        return;
+        tracing::warn!("SSE resync_required received; reconciling inbox summary and reconnecting");
+        reconcile_inbox_summary(ctx).await?;
+        return Ok(true);
     }
 
     let Ok(ev) = serde_json::from_str::<StreamEvent>(data) else {
-        return;
+        return Ok(false);
     };
 
     if let Ok(payload) = serde_json::from_str::<Value>(&ev.payload_json) {
@@ -462,7 +554,7 @@ async fn process_sse_frame(
             };
             let _ = ctx
                 .state
-                .record_inbox_update(agent_id, unread, deliverable_seq);
+                .record_inbox_update(agent_id, unread, deliverable_seq, ev.event_seq);
 
             if ev.event_type == "message.deliverable" {
                 if ctx.workers.is_headless_worker(agent_id) {
@@ -483,4 +575,5 @@ async fn process_sse_frame(
     if let Ok(next_seq) = ctx.state.advance_last_event_seq(ev.event_seq) {
         let _ = ctx.seq_tx.send(next_seq);
     }
+    Ok(false)
 }

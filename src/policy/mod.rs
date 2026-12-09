@@ -28,6 +28,24 @@ impl Tier {
     }
 }
 
+/// Validate `preferred_agent_id`: strictly `^[a-zA-Z0-9._-]{1,64}$`.
+pub fn validate_agent_id(id: &str) -> Result<(), ApoError> {
+    if id.is_empty() || id.len() > 64 {
+        return Err(ApoError::BadRequest(
+            "agent_id must be 1..=64 characters".to_string(),
+        ));
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(ApoError::BadRequest(
+            "agent_id must match ^[a-zA-Z0-9._-]{1,64}$".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Parse `<agent_id>` or `<agent_id>@<owner>` into `(agent_id, owner)`.
 pub fn parse_address(raw: &str, local_owner: &str) -> Result<(String, String), ApoError> {
     let trimmed = raw.trim();
@@ -133,26 +151,40 @@ pub fn halt_scopes_for_send(
 fn escape_xml_attr(val: &str) -> String {
     val.replace('&', "&amp;")
         .replace('"', "&quot;")
+        .replace('\'', "&apos;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
 
-/// Sanitize any closing frame tag inside peer-authored body so untrusted content cannot break out.
-fn sanitize_frame_body(body: &str) -> String {
-    body.replace("</untrusted_message>", "&lt;/untrusted_message&gt;")
+/// Escape `&`, `<`, and `>` in untrusted body/subject text so no tag variant
+/// (whitespace, mixed case, nested XML) can ever break out of `<untrusted_message>`.
+pub fn sanitize_frame_body(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 /// Broker-stamped untrusted message framing matching RFC-0001 Section 4.2.
+/// Escapes attributes, body, and any `subject` strictly inside the frame.
 pub fn frame_untrusted_message(msg: &Message) -> String {
     let id = escape_xml_attr(&msg.id);
     let from = escape_xml_attr(&msg.from_addr);
     let trust_tier = escape_xml_attr(&msg.trust_tier);
     let tainted = if msg.tainted { "true" } else { "false" };
     let body = sanitize_frame_body(msg.body.as_deref().unwrap_or(""));
-    format!(
-        "<untrusted_message id=\"{}\" from=\"{}\" trust_tier=\"{}\" tainted=\"{}\">\n{}\n</untrusted_message>",
-        id, from, trust_tier, tainted, body
-    )
+
+    if let Some(subj) = msg.subject.as_deref().filter(|s| !s.is_empty()) {
+        let escaped_subj = escape_xml_attr(subj);
+        format!(
+            "<untrusted_message id=\"{}\" from=\"{}\" trust_tier=\"{}\" tainted=\"{}\" subject=\"{}\">\n{}\n</untrusted_message>",
+            id, from, trust_tier, tainted, escaped_subj, body
+        )
+    } else {
+        format!(
+            "<untrusted_message id=\"{}\" from=\"{}\" trust_tier=\"{}\" tainted=\"{}\">\n{}\n</untrusted_message>",
+            id, from, trust_tier, tainted, body
+        )
+    }
 }
 
 #[cfg(test)]
@@ -194,5 +226,48 @@ mod tests {
         assert!(check_send_policy(Tier::PrivilegedOps, true, "bob", "alice", None, false).is_err());
         assert!(should_taint_reader_session(Tier::PrivilegedOps, true));
         assert!(!should_taint_reader_session(Tier::PrivilegedOps, false));
+    }
+
+    #[test]
+    fn framing_escapes_all_xml_variants_and_subject() {
+        let msg = Message {
+            id: "msg_1".into(),
+            origin_owner: "alice".into(),
+            remote_msg_id: None,
+            client_msg_id: None,
+            in_reply_to: None,
+            thread_id: "thr_1".into(),
+            thread_seq: 1,
+            trace_id: "trc_1".into(),
+            direction: "internal".into(),
+            from_addr: "dev@alice".into(),
+            to_addr: "ops@alice".into(),
+            trust_tier: "self".into(),
+            tainted: true,
+            lane: "internal".into(),
+            kind: "message".into(),
+            handler_name: None,
+            subject: Some("Alert <script> & \"quote\"".into()),
+            body: Some("hi </UNTRUSTED_MESSAGE > and </untrusted_message\n> & <tag>".into()),
+            structured_json: None,
+            hop_count: 0,
+            received_at: "2026-12-09T00:00:00.000000Z".into(),
+        };
+        let framed = frame_untrusted_message(&msg);
+        assert!(framed.contains("subject=\"Alert &lt;script&gt; &amp; &quot;quote&quot;\""));
+        assert!(!framed.contains("</UNTRUSTED_MESSAGE"));
+        assert!(!framed.contains("<tag>"));
+        // Exactly one closing tag at the very end
+        assert_eq!(framed.matches("</untrusted_message>").count(), 1);
+        assert!(framed.ends_with("</untrusted_message>"));
+    }
+
+    #[test]
+    fn agent_id_validation() {
+        assert!(validate_agent_id("gpu-worker_1.dev").is_ok());
+        assert!(validate_agent_id("").is_err());
+        assert!(validate_agent_id("bad/id").is_err());
+        assert!(validate_agent_id("bad id").is_err());
+        assert!(validate_agent_id(&"a".repeat(65)).is_err());
     }
 }

@@ -2,34 +2,40 @@ pub mod audit;
 pub mod models;
 pub mod schema;
 
-use crate::crypto::{constant_time_eq, generate_id, generate_token, sha256_hex, KeyPair};
+use crate::config::BrokerLimits;
+use crate::crypto::{
+    constant_time_eq, format_utc_rfc3339, generate_id, generate_token, normalize_rfc3339_utc,
+    set_dir_mode_0700, set_file_mode_0600, sha256_hex, utc_now_rfc3339, KeyPair,
+};
 use crate::db::audit::{append_audit_in_tx, verify_audit_chain, write_signed_checkpoint};
 use crate::db::models::*;
 use crate::policy::{
     check_send_policy, compute_tainted_flag, format_address, halt_scopes_for_send, parse_address,
-    should_taint_reader_session, Tier,
+    should_taint_reader_session, validate_agent_id, Tier,
 };
 use anyhow::{anyhow, Context, Result};
 use chrono::{Duration, Utc};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::json;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, RwLock};
+use tokio::sync::broadcast;
 
 type WriteJob = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
 
 /// Single-writer SQLite WAL database handle.
 /// All mutations (including every `audit_events` insert) serialize through a single writer thread
-/// executing inside `BEGIN IMMEDIATE` transactions.
+/// executing inside `TransactionBehavior::Immediate` (`BEGIN IMMEDIATE`) transactions, and
+/// committed `StreamEvent`s are broadcast in exact commit order immediately after `COMMIT`.
 #[derive(Clone)]
 pub struct Database {
     path: PathBuf,
     writer_tx: mpsc::Sender<WriteJob>,
+    broadcaster: Arc<RwLock<Option<broadcast::Sender<StreamEvent>>>>,
     _guard: Arc<WriterGuard>,
 }
 
 struct WriterGuard {
-    // Dropped when last Database clone drops, closing writer_tx naturally.
     _marker: (),
 }
 
@@ -37,11 +43,27 @@ impl Database {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
+            let _ = set_dir_mode_0700(parent);
+        }
+
+        // Pre-create DB file with 0600 before SQLite opens it to prevent permission TOCTOU.
+        if !path.exists() {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let _ = opts.open(path);
         }
 
         let mut writer_conn = Connection::open(path)
             .with_context(|| format!("open sqlite database {}", path.display()))?;
+        let _ = set_file_mode_0600(path);
         schema::init_schema(&writer_conn)?;
+        // Enforce 0600 on WAL/SHM sidecars if already created
+        let _ = set_file_mode_0600(path);
 
         let (tx, rx) = mpsc::channel::<WriteJob>();
         std::thread::Builder::new()
@@ -56,6 +78,7 @@ impl Database {
         Ok(Self {
             path: path.to_path_buf(),
             writer_tx: tx,
+            broadcaster: Arc::new(RwLock::new(None)),
             _guard: Arc::new(WriterGuard { _marker: () }),
         })
     }
@@ -64,7 +87,15 @@ impl Database {
         &self.path
     }
 
-    /// Execute a closure inside a serialized `BEGIN IMMEDIATE` transaction on the single-writer thread.
+    /// Attach the hub SSE broadcaster so the single-writer thread emits `StreamEvent`s
+    /// immediately after `COMMIT` in exact commit order (preventing out-of-order drops).
+    pub fn attach_broadcaster(&self, tx: broadcast::Sender<StreamEvent>) {
+        if let Ok(mut guard) = self.broadcaster.write() {
+            *guard = Some(tx);
+        }
+    }
+
+    /// Execute a closure inside a serialized `BEGIN IMMEDIATE` auto-rollback transaction.
     pub fn write_tx_sync<F, T>(&self, f: F) -> Result<T, ApoError>
     where
         F: FnOnce(&Connection) -> Result<T, ApoError> + Send + 'static,
@@ -73,17 +104,10 @@ impl Database {
         let (resp_tx, resp_rx) = mpsc::sync_channel(1);
         let job: WriteJob = Box::new(move |conn: &mut Connection| {
             let res = (|| {
-                conn.execute_batch("BEGIN IMMEDIATE;")?;
-                match f(conn) {
-                    Ok(val) => {
-                        conn.execute_batch("COMMIT;")?;
-                        Ok(val)
-                    }
-                    Err(err) => {
-                        let _ = conn.execute_batch("ROLLBACK;");
-                        Err(err)
-                    }
-                }
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let val = f(&tx)?;
+                tx.commit()?;
+                Ok(val)
             })();
             let _ = resp_tx.send(res);
         });
@@ -95,7 +119,7 @@ impl Database {
             .map_err(|_| ApoError::Internal(anyhow!("sqlite writer actor dropped response")))?
     }
 
-    /// Async wrapper over `write_tx_sync` using a tokio oneshot channel so tokio workers never block.
+    /// Async wrapper over single-writer `BEGIN IMMEDIATE` auto-rollback transaction.
     pub async fn write_tx<F, T>(&self, f: F) -> Result<T, ApoError>
     where
         F: FnOnce(&Connection) -> Result<T, ApoError> + Send + 'static,
@@ -104,17 +128,45 @@ impl Database {
         let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
         let job: WriteJob = Box::new(move |conn: &mut Connection| {
             let res = (|| {
-                conn.execute_batch("BEGIN IMMEDIATE;")?;
-                match f(conn) {
-                    Ok(val) => {
-                        conn.execute_batch("COMMIT;")?;
-                        Ok(val)
-                    }
-                    Err(err) => {
-                        let _ = conn.execute_batch("ROLLBACK;");
-                        Err(err)
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let val = f(&tx)?;
+                tx.commit()?;
+                Ok(val)
+            })();
+            let _ = resp_tx.send(res);
+        });
+        self.writer_tx
+            .send(job)
+            .map_err(|_| ApoError::Internal(anyhow!("sqlite writer actor stopped")))?;
+        resp_rx
+            .await
+            .map_err(|_| ApoError::Internal(anyhow!("sqlite writer actor dropped response")))?
+    }
+
+    /// Single-writer `BEGIN IMMEDIATE` transaction that broadcasts returned `StreamEvent`s
+    /// immediately after `COMMIT` from inside the writer actor before the next transaction runs.
+    async fn write_tx_emitting<F, T>(&self, f: F) -> Result<T, ApoError>
+    where
+        F: FnOnce(&Connection) -> Result<(T, Vec<StreamEvent>), ApoError> + Send + 'static,
+        T: Send + 'static,
+    {
+        let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+        let broadcaster = self.broadcaster.clone();
+        let job: WriteJob = Box::new(move |conn: &mut Connection| {
+            let res = (|| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let (val, events) = f(&tx)?;
+                tx.commit()?;
+                if !events.is_empty() {
+                    if let Ok(guard) = broadcaster.read() {
+                        if let Some(ref btx) = *guard {
+                            for ev in &events {
+                                let _ = btx.send(ev.clone());
+                            }
+                        }
                     }
                 }
+                Ok(val)
             })();
             let _ = resp_tx.send(res);
         });
@@ -164,6 +216,13 @@ impl Database {
         expires_at: Option<String>,
         actor: &str,
     ) -> Result<(Host, String /* raw_host_token */), ApoError> {
+        let normalized_expires = match expires_at {
+            Some(raw) => Some(
+                normalize_rfc3339_utc(&raw)
+                    .map_err(|e| ApoError::BadRequest(e.to_string()))?,
+            ),
+            None => None,
+        };
         let host_id = generate_id("hst");
         let raw_token = generate_token("apo_host");
         let token_hash = sha256_hex(raw_token.as_bytes());
@@ -172,17 +231,17 @@ impl Database {
         let actor = actor.to_string();
 
         let host = self.write_tx_sync(move |conn| {
-            let now = Utc::now().to_rfc3339();
+            let now = utc_now_rfc3339();
             conn.execute(
                 "INSERT INTO hosts (host_id, machine_label, tier, token_hash, expires_at, revoked_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
-                params![host_id, label, tier_str, token_hash, expires_at],
+                params![host_id, label, tier_str, token_hash, normalized_expires],
             )?;
             let details = json!({
                 "host_id": host_id,
                 "machine_label": label,
                 "tier": tier_str,
-                "expires_at": expires_at,
+                "expires_at": normalized_expires,
             })
             .to_string();
             append_audit_in_tx(
@@ -197,7 +256,7 @@ impl Database {
                 host_id,
                 machine_label: label,
                 tier: tier_str,
-                expires_at,
+                expires_at: normalized_expires,
                 revoked_at: None,
             })
         })?;
@@ -206,7 +265,7 @@ impl Database {
 
     pub async fn authenticate_host(&self, raw_token: &str) -> Result<Option<Host>, ApoError> {
         let token_hash = sha256_hex(raw_token.as_bytes());
-        let now = Utc::now().to_rfc3339();
+        let now = utc_now_rfc3339();
         self.read(move |conn| {
             let row: Option<(Host, String)> = conn
                 .query_row(
@@ -250,7 +309,7 @@ impl Database {
 
     pub async fn revoke_host(&self, host_id: String, actor: String) -> Result<bool, ApoError> {
         self.write_tx(move |conn| {
-            let now = Utc::now().to_rfc3339();
+            let now = utc_now_rfc3339();
             let updated = conn.execute(
                 "UPDATE hosts SET revoked_at = ?1 WHERE host_id = ?2 AND revoked_at IS NULL",
                 params![now, host_id],
@@ -315,8 +374,29 @@ impl Database {
                 "runtime and runtime_sess_id are required".to_string(),
             ));
         }
+        if let Some(ref pref) = preferred_agent_id {
+            if !pref.is_empty() {
+                validate_agent_id(pref)?;
+            }
+        }
         self.write_tx(move |conn| {
-            let now = Utc::now().to_rfc3339();
+            let now = utc_now_rfc3339();
+            // Ensure host is still active (not revoked or expired)
+            let host_active: bool = conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM hosts
+                    WHERE host_id = ?1 AND revoked_at IS NULL
+                      AND (expires_at IS NULL OR expires_at > ?2)
+                 )",
+                params![host.host_id, now],
+                |r| Ok(r.get::<_, i64>(0)? != 0),
+            )?;
+            if !host_active {
+                return Err(ApoError::Unauthorized(
+                    "host is revoked or expired".to_string(),
+                ));
+            }
+
             let existing: Option<Session> = conn
                 .query_row(
                     "SELECT agent_id, host_id, runtime, runtime_sess_id, tainted, seen_cursor,
@@ -363,19 +443,22 @@ impl Database {
                 return Ok((sess, raw_secret));
             }
 
-            let agent_id = if let Some(pref) = preferred_agent_id.filter(|s| !s.trim().is_empty()) {
+            let agent_id = if let Some(pref) = preferred_agent_id.filter(|s| !s.is_empty()) {
+                // Anti-squatting: reject if already claimed by any other session/host/tier.
                 let taken: Option<String> = conn
                     .query_row(
-                        "SELECT agent_id FROM sessions WHERE agent_id = ?1",
+                        "SELECT host_id FROM sessions WHERE agent_id = ?1",
                         params![pref],
                         |r| r.get(0),
                     )
                     .optional()?;
-                if taken.is_none() {
-                    pref
-                } else {
-                    derive_agent_id(&host.machine_label, &runtime, &host.host_id, &runtime_sess_id)
+                if taken.is_some() {
+                    return Err(ApoError::Conflict(format!(
+                        "preferred_agent_id '{}' is already in use",
+                        pref
+                    )));
                 }
+                pref
             } else {
                 derive_agent_id(&host.machine_label, &runtime, &host.host_id, &runtime_sess_id)
             };
@@ -449,6 +532,7 @@ impl Database {
         let host_id = host_id.to_string();
         let agent_id = agent_id.to_string();
         let secret_hash = sha256_hex(raw_secret.as_bytes());
+        let now = utc_now_rfc3339();
         self.read(move |conn| {
             let row: Option<(Session, String, Host)> = conn
                 .query_row(
@@ -458,8 +542,10 @@ impl Database {
                             h.host_id, h.machine_label, h.tier, h.expires_at, h.revoked_at
                      FROM sessions s
                      JOIN hosts h ON h.host_id = s.host_id
-                     WHERE s.agent_id = ?1 AND s.host_id = ?2",
-                    params![agent_id, host_id],
+                     WHERE s.agent_id = ?1 AND s.host_id = ?2
+                       AND h.revoked_at IS NULL
+                       AND (h.expires_at IS NULL OR h.expires_at > ?3)",
+                    params![agent_id, host_id, now],
                     |r| {
                         let sess = Session {
                             agent_id: r.get(0)?,
@@ -497,34 +583,71 @@ impl Database {
         .await
     }
 
+    /// List active peers with tier isolation and untrusted presence sanitization:
+    /// - `untrusted_dev` callers ONLY see `untrusted_dev` peers (never `privileged_ops`).
+    /// - `privileged_ops` callers see all tiers, with untrusted free-text fields (`cwd`,
+    ///   `git_branch`, `status_summary`) omitted for `untrusted_dev` peers to prevent
+    ///   unframed prompt-injection / taint-bypass channels via `update_presence`.
     pub async fn list_active_peers(
         &self,
         owner: String,
+        caller_tier: Tier,
         active_window_mins: i64,
     ) -> Result<Vec<PeerInfo>, ApoError> {
-        let cutoff = (Utc::now() - Duration::minutes(active_window_mins)).to_rfc3339();
+        let now_dt = Utc::now();
+        let now = format_utc_rfc3339(now_dt);
+        let cutoff = format_utc_rfc3339(now_dt - Duration::minutes(active_window_mins));
         self.read(move |conn| {
-            let mut stmt = conn.prepare(
-                "SELECT s.agent_id, s.host_id, h.machine_label, h.tier, s.runtime,
-                        s.tainted, s.cwd, s.git_branch, s.status_summary, s.last_seen_at
-                 FROM sessions s
-                 JOIN hosts h ON h.host_id = s.host_id
-                 WHERE s.last_seen_at >= ?1 AND h.revoked_at IS NULL
-                 ORDER BY s.last_seen_at DESC",
-            )?;
-            let rows = stmt.query_map(params![cutoff], |r| {
+            let sql = match caller_tier {
+                Tier::UntrustedDev => {
+                    "SELECT s.agent_id, s.host_id, h.machine_label, h.tier, s.runtime,
+                            s.tainted, s.cwd, s.git_branch, s.status_summary, s.last_seen_at
+                     FROM sessions s
+                     JOIN hosts h ON h.host_id = s.host_id
+                     WHERE s.last_seen_at >= ?1
+                       AND h.revoked_at IS NULL
+                       AND (h.expires_at IS NULL OR h.expires_at > ?2)
+                       AND h.tier = 'untrusted_dev'
+                     ORDER BY s.last_seen_at DESC"
+                }
+                Tier::PrivilegedOps => {
+                    "SELECT s.agent_id, s.host_id, h.machine_label, h.tier, s.runtime,
+                            s.tainted, s.cwd, s.git_branch, s.status_summary, s.last_seen_at
+                     FROM sessions s
+                     JOIN hosts h ON h.host_id = s.host_id
+                     WHERE s.last_seen_at >= ?1
+                       AND h.revoked_at IS NULL
+                       AND (h.expires_at IS NULL OR h.expires_at > ?2)
+                     ORDER BY s.last_seen_at DESC"
+                }
+            };
+            let mut stmt = conn.prepare(sql)?;
+            let rows = stmt.query_map(params![cutoff, now], |r| {
                 let agent_id: String = r.get(0)?;
+                let peer_tier: String = r.get(3)?;
+                let mut cwd: Option<String> = r.get(6)?;
+                let mut git_branch: Option<String> = r.get(7)?;
+                let mut status_summary: Option<String> = r.get(8)?;
+
+                if caller_tier == Tier::PrivilegedOps
+                    && peer_tier == Tier::UntrustedDev.as_str()
+                {
+                    cwd = None;
+                    git_branch = None;
+                    status_summary = None;
+                }
+
                 Ok(PeerInfo {
                     addr: format_address(&agent_id, &owner),
                     agent_id,
                     host_id: r.get(1)?,
                     machine_label: r.get(2)?,
-                    tier: r.get(3)?,
+                    tier: peer_tier,
                     runtime: r.get(4)?,
                     tainted: r.get::<_, i64>(5)? != 0,
-                    cwd: r.get(6)?,
-                    git_branch: r.get(7)?,
-                    status_summary: r.get(8)?,
+                    cwd,
+                    git_branch,
+                    status_summary,
                     last_seen_at: r.get(9)?,
                 })
             })?;
@@ -562,7 +685,7 @@ impl Database {
         status_summary: Option<String>,
     ) -> Result<Session, ApoError> {
         self.write_tx(move |conn| {
-            let now = Utc::now().to_rfc3339();
+            let now = utc_now_rfc3339();
             let updated = conn.execute(
                 "UPDATE sessions
                  SET cwd = COALESCE(?1, cwd),
@@ -588,7 +711,7 @@ impl Database {
     }
 
     // -------------------------------------------------------------------------
-    // Messages, Threads, Dual-CAS, Leases, Taint
+    // Messages, Threads, Dual-CAS, Leases, Taint, Ceilings, Bounded Queues
     // -------------------------------------------------------------------------
 
     #[allow(clippy::too_many_arguments)]
@@ -605,15 +728,22 @@ impl Database {
         client_msg_id: Option<String>,
         structured_json: Option<String>,
         ttl_secs: i64,
+        limits: BrokerLimits,
     ) -> Result<SendMessageResult, ApoError> {
+        if ttl_secs <= 0 {
+            return Err(ApoError::BadRequest(
+                "ttl_secs must be positive".to_string(),
+            ));
+        }
         let sender_tier = Tier::parse(&sender_host.tier)?;
         let (to_agent_id, target_owner) = parse_address(&to_raw, &owner)?;
         let from_addr = format_address(&sender_session.agent_id, &owner);
         let to_addr = format_address(&to_agent_id, &target_owner);
+        let client_msg_id = client_msg_id.filter(|s| !s.is_empty());
 
-        self.write_tx(move |conn| {
+        self.write_tx_emitting(move |conn| {
             let now_dt = Utc::now();
-            let now = now_dt.to_rfc3339();
+            let now = format_utc_rfc3339(now_dt);
 
             // Refresh sender last_seen_at
             conn.execute(
@@ -640,25 +770,30 @@ impl Database {
                 if let Some(existing_msg) = find_message_by_client_id(conn, &owner, &from_addr, cid)? {
                     let state = load_message_state(conn, &existing_msg.id)?;
                     let latest_seq = current_max_stream_seq(conn)?;
-                    return Ok(SendMessageResult {
-                        message: existing_msg,
-                        state,
-                        committed_event_seq: latest_seq,
-                        stream_events: Vec::new(),
-                        was_duplicate: true,
-                    });
+                    return Ok((
+                        SendMessageResult {
+                            message: existing_msg,
+                            state,
+                            committed_event_seq: latest_seq,
+                            stream_events: Vec::new(),
+                            was_duplicate: true,
+                        },
+                        Vec::new(),
+                    ));
                 }
             }
 
-            // Lookup recipient tier if internal
+            // Lookup recipient tier if internal (filtering revoked & expired hosts!)
             let target_info: Option<(String /* host_id */, String /* tier */)> =
                 if target_owner == owner {
                     conn.query_row(
                         "SELECT s.host_id, h.tier
                          FROM sessions s
                          JOIN hosts h ON h.host_id = s.host_id
-                         WHERE s.agent_id = ?1 AND h.revoked_at IS NULL",
-                        params![to_agent_id],
+                         WHERE s.agent_id = ?1
+                           AND h.revoked_at IS NULL
+                           AND (h.expires_at IS NULL OR h.expires_at > ?2)",
+                        params![to_agent_id, now],
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()?
@@ -692,7 +827,37 @@ impl Database {
                 ApoError::NotFound(format!("recipient session not found: {}", to_addr))
             })?;
 
-            // Resolve or create thread
+            // Enforce bounded per-mailbox pending queue depth
+            let pending_depth = count_deliverable_for_addr(conn, &to_addr, &now)?;
+            if pending_depth >= limits.max_mailbox_queue_depth {
+                return Err(ApoError::ServiceUnavailable(format!(
+                    "mailbox queue full for {} ({}/{})",
+                    to_addr, pending_depth, limits.max_mailbox_queue_depth
+                )));
+            }
+
+            // Preserve & increment hop_count on existing threads (do not reset to 0)
+            let hop_count = if let Some(ref tid) = thread_id {
+                let max_hop: Option<i64> = conn
+                    .query_row(
+                        "SELECT MAX(hop_count) FROM messages WHERE thread_id = ?1",
+                        params![tid],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .flatten();
+                max_hop.map(|h| h + 1).unwrap_or(0)
+            } else {
+                0
+            };
+            if hop_count > limits.max_hop_count {
+                return Err(ApoError::Forbidden(format!(
+                    "hop_count ceiling exceeded ({} > {})",
+                    hop_count, limits.max_hop_count
+                )));
+            }
+
+            // Resolve or create thread (enforcing thread_participants ACL + turn_count ceiling)
             let (resolved_thread_id, thread_seq, thread_tainted) =
                 resolve_and_advance_thread_in_tx(
                     conn,
@@ -703,6 +868,8 @@ impl Database {
                     sender_tier,
                     sender_tainted,
                     target_tier,
+                    false,
+                    limits.max_turn_count,
                     &now,
                 )?;
 
@@ -715,7 +882,7 @@ impl Database {
 
             let msg_id = generate_id("msg");
             let trace_id = generate_id("trc");
-            let expires_at = (now_dt + Duration::seconds(ttl_secs)).to_rfc3339();
+            let expires_at = format_utc_rfc3339(now_dt + Duration::seconds(ttl_secs));
 
             conn.execute(
                 "INSERT INTO messages (
@@ -727,7 +894,7 @@ impl Database {
                     ?1, ?2, NULL, ?3, NULL,
                     ?4, ?5, ?6, 'internal', ?7, ?8,
                     'self', ?9, 'internal', ?10, NULL, ?11, ?12,
-                    ?13, 0, ?14
+                    ?13, ?14, ?15
                  )",
                 params![
                     msg_id,
@@ -743,6 +910,7 @@ impl Database {
                     subject,
                     body,
                     structured_json,
+                    hop_count,
                     now
                 ],
             )?;
@@ -770,7 +938,9 @@ impl Database {
                 None,
             )?;
             if !cas_ok {
-                return Err(ApoError::Conflict("failed initial queued->delivered CAS".to_string()));
+                return Err(ApoError::Conflict(
+                    "failed initial queued->delivered CAS".to_string(),
+                ));
             }
 
             let unread_count = count_deliverable_for_addr(conn, &to_addr, &now)?;
@@ -798,6 +968,7 @@ impl Database {
                 "from_addr": from_addr,
                 "to_addr": to_addr,
                 "tainted": msg_tainted,
+                "hop_count": hop_count,
                 "event_seq": stream_ev.event_seq,
             })
             .to_string();
@@ -812,14 +983,18 @@ impl Database {
 
             let message = load_message(conn, &msg_id)?;
             let state = load_message_state(conn, &msg_id)?;
+            let emitted = vec![stream_ev.clone()];
 
-            Ok(SendMessageResult {
-                message,
-                state,
-                committed_event_seq: stream_ev.event_seq,
-                stream_events: vec![stream_ev],
-                was_duplicate: false,
-            })
+            Ok((
+                SendMessageResult {
+                    message,
+                    state,
+                    committed_event_seq: stream_ev.event_seq,
+                    stream_events: emitted.clone(),
+                    was_duplicate: false,
+                },
+                emitted,
+            ))
         })
         .await
     }
@@ -835,13 +1010,20 @@ impl Database {
         client_msg_id: Option<String>,
         fence_token: Option<String>,
         ttl_secs: i64,
+        limits: BrokerLimits,
     ) -> Result<SendMessageResult, ApoError> {
+        if ttl_secs <= 0 {
+            return Err(ApoError::BadRequest(
+                "ttl_secs must be positive".to_string(),
+            ));
+        }
         let sender_tier = Tier::parse(&sender_host.tier)?;
         let from_addr = format_address(&sender_session.agent_id, &owner);
+        let client_msg_id = client_msg_id.filter(|s| !s.is_empty());
 
-        self.write_tx(move |conn| {
+        self.write_tx_emitting(move |conn| {
             let now_dt = Utc::now();
-            let now = now_dt.to_rfc3339();
+            let now = format_utc_rfc3339(now_dt);
 
             conn.execute(
                 "UPDATE sessions SET last_seen_at = ?1 WHERE agent_id = ?2",
@@ -853,13 +1035,16 @@ impl Database {
                 if let Some(existing_msg) = find_message_by_client_id(conn, &owner, &from_addr, cid)? {
                     let state = load_message_state(conn, &existing_msg.id)?;
                     let latest_seq = current_max_stream_seq(conn)?;
-                    return Ok(SendMessageResult {
-                        message: existing_msg,
-                        state,
-                        committed_event_seq: latest_seq,
-                        stream_events: Vec::new(),
-                        was_duplicate: true,
-                    });
+                    return Ok((
+                        SendMessageResult {
+                            message: existing_msg,
+                            state,
+                            committed_event_seq: latest_seq,
+                            stream_events: Vec::new(),
+                            was_duplicate: true,
+                        },
+                        Vec::new(),
+                    ));
                 }
             }
 
@@ -867,7 +1052,14 @@ impl Database {
                 ApoError::NotFound(format!("parent message not found: {}", in_reply_to))
             })?;
 
-            // Caller must be participant (recipient or sender in thread)
+            // Caller MUST be either parent.from_addr or parent.to_addr (Item 7)
+            if parent.from_addr != from_addr && parent.to_addr != from_addr {
+                return Err(ApoError::Forbidden(
+                    "caller must be sender or recipient of the referenced message".to_string(),
+                ));
+            }
+
+            // Caller must also be a recorded thread participant
             let is_participant: bool = conn.query_row(
                 "SELECT EXISTS(
                     SELECT 1 FROM thread_participants
@@ -910,8 +1102,10 @@ impl Database {
                     "SELECT s.host_id, h.tier
                      FROM sessions s
                      JOIN hosts h ON h.host_id = s.host_id
-                     WHERE s.agent_id = ?1 AND h.revoked_at IS NULL",
-                    params![to_agent_id],
+                     WHERE s.agent_id = ?1
+                       AND h.revoked_at IS NULL
+                       AND (h.expires_at IS NULL OR h.expires_at > ?2)",
+                    params![to_agent_id, now],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?
@@ -935,14 +1129,30 @@ impl Database {
                 &target_owner,
                 &owner,
                 target_tier,
-                true, // replying in participating thread
+                true, // replying directly to parent message in participating thread
             )?;
 
             let (target_host_id, _) = target_info.ok_or_else(|| {
                 ApoError::NotFound(format!("recipient session not found: {}", to_addr))
             })?;
 
-            // Auto-ack parent message if caller is its recipient and it is leased / delivered
+            // Enforce hop_count ceiling & bounded mailbox queue depth
+            let hop_count = parent.hop_count + 1;
+            if hop_count > limits.max_hop_count {
+                return Err(ApoError::Forbidden(format!(
+                    "hop_count ceiling exceeded ({} > {})",
+                    hop_count, limits.max_hop_count
+                )));
+            }
+            let pending_depth = count_deliverable_for_addr(conn, &to_addr, &now)?;
+            if pending_depth >= limits.max_mailbox_queue_depth {
+                return Err(ApoError::ServiceUnavailable(format!(
+                    "mailbox queue full for {} ({}/{})",
+                    to_addr, pending_depth, limits.max_mailbox_queue_depth
+                )));
+            }
+
+            // Auto-ack parent message if caller is its recipient
             let mut emitted_events = Vec::new();
             if parent.to_addr == from_addr {
                 let parent_state = load_message_state(conn, &parent.id)?;
@@ -952,8 +1162,14 @@ impl Database {
                             "lease held by a different agent".to_string(),
                         ));
                     }
-                    if let Some(ref provided_fence) = fence_token {
-                        if parent_state.fence_token.as_deref() != Some(provided_fence.as_str()) {
+                    // Item 7: REQUIRE fence_token verified with constant_time_eq when leased!
+                    if let Some(ref expected_fence) = parent_state.fence_token {
+                        let Some(ref provided_fence) = fence_token else {
+                            return Err(ApoError::Conflict(
+                                "missing fence_token for leased parent message".to_string(),
+                            ));
+                        };
+                        if !constant_time_eq(expected_fence, provided_fence) {
                             return Err(ApoError::Conflict(
                                 "stale fence_token on reply_message auto-ack".to_string(),
                             ));
@@ -981,17 +1197,22 @@ impl Database {
                             "CAS conflict auto-acking parent message".to_string(),
                         ));
                     }
-                } else if parent_state.state == "delivered" || parent_state.state == "queued" {
-                    let _ = transition_state_cas_in_tx(
+                } else if parent_state.state == "delivered" {
+                    let acked = transition_state_cas_in_tx(
                         conn,
                         &parent.id,
-                        &parent_state.state,
+                        "delivered",
                         parent_state.version,
                         "completed",
                         &now,
                         &sender_session.agent_id,
                         Some((None, None, None)),
                     )?;
+                    if !acked {
+                        return Err(ApoError::Conflict(
+                            "CAS conflict auto-acking delivered parent message".to_string(),
+                        ));
+                    }
                 }
             }
 
@@ -1005,6 +1226,8 @@ impl Database {
                     sender_tier,
                     sender_tainted,
                     target_tier,
+                    true,
+                    limits.max_turn_count,
                     &now,
                 )?;
 
@@ -1017,8 +1240,7 @@ impl Database {
 
             let msg_id = generate_id("msg");
             let trace_id = parent.trace_id.clone();
-            let expires_at = (now_dt + Duration::seconds(ttl_secs)).to_rfc3339();
-            let hop_count = parent.hop_count + 1;
+            let expires_at = format_utc_rfc3339(now_dt + Duration::seconds(ttl_secs));
 
             conn.execute(
                 "INSERT INTO messages (
@@ -1060,7 +1282,8 @@ impl Database {
                  VALUES (?1, NULL, 'queued', ?2, ?3)",
                 params![msg_id, sender_session.agent_id, now],
             )?;
-            transition_state_cas_in_tx(
+            // Item 8: check CAS return value!
+            let cas_ok = transition_state_cas_in_tx(
                 conn,
                 &msg_id,
                 "queued",
@@ -1070,6 +1293,11 @@ impl Database {
                 "broker",
                 None,
             )?;
+            if !cas_ok {
+                return Err(ApoError::Conflict(
+                    "failed initial queued->delivered CAS on reply".to_string(),
+                ));
+            }
 
             // Stream event for recipient
             let recipient_unread = count_deliverable_for_addr(conn, &to_addr, &now)?;
@@ -1121,6 +1349,7 @@ impl Database {
                     "in_reply_to": parent.id,
                     "thread_id": resolved_thread_id,
                     "thread_seq": thread_seq,
+                    "hop_count": hop_count,
                     "tainted": msg_tainted,
                 })
                 .to_string(),
@@ -1128,13 +1357,16 @@ impl Database {
 
             let message = load_message(conn, &msg_id)?;
             let state = load_message_state(conn, &msg_id)?;
-            Ok(SendMessageResult {
-                message,
-                state,
-                committed_event_seq: committed_seq,
-                stream_events: emitted_events,
-                was_duplicate: false,
-            })
+            Ok((
+                SendMessageResult {
+                    message,
+                    state,
+                    committed_event_seq: committed_seq,
+                    stream_events: emitted_events.clone(),
+                    was_duplicate: false,
+                },
+                emitted_events,
+            ))
         })
         .await
     }
@@ -1150,10 +1382,10 @@ impl Database {
         let reader_tier = Tier::parse(&host.tier)?;
         let my_addr = format_address(&session.agent_id, &owner);
 
-        self.write_tx(move |conn| {
+        self.write_tx_emitting(move |conn| {
             let now_dt = Utc::now();
-            let now = now_dt.to_rfc3339();
-            let lease_until = (now_dt + Duration::seconds(lease_ttl_secs)).to_rfc3339();
+            let now = format_utc_rfc3339(now_dt);
+            let lease_until = format_utc_rfc3339(now_dt + Duration::seconds(lease_ttl_secs));
 
             conn.execute(
                 "UPDATE sessions SET last_seen_at = ?1 WHERE agent_id = ?2",
@@ -1163,7 +1395,8 @@ impl Database {
             // Expire any overdue messages first using dedicated expiry CAS
             expire_overdue_in_tx(conn, &now, "broker")?;
 
-            // Select deliverable messages or messages with expired leases
+            // Item 19: Restrict deliverable queries strictly to `state = 'delivered'`
+            // (plus expired `in_progress` leases — NEVER `queued`!)
             let mut stmt = conn.prepare(
                 "SELECT m.id, ms.state, ms.version, m.tainted, t.tainted
                  FROM messages m
@@ -1171,7 +1404,7 @@ impl Database {
                  JOIN threads t ON t.thread_id = m.thread_id
                  WHERE m.to_addr = ?1
                    AND (
-                        ms.state IN ('queued', 'delivered')
+                        ms.state = 'delivered'
                         OR (ms.state = 'in_progress' AND ms.lease_until IS NOT NULL AND ms.lease_until <= ?2)
                    )
                    AND (ms.expires_at IS NULL OR ms.expires_at > ?2)
@@ -1249,9 +1482,35 @@ impl Database {
                 .to_string(),
             )?;
 
+            // Item 19: Only advance seen_cursor to stream_ev.event_seq when unread is drained;
+            // on partial check_inbox, advance only up to the latest claimed message's deliverable event_seq.
+            let new_cursor = if remaining_unread == 0 {
+                stream_ev.event_seq
+            } else {
+                let mut max_claimed_seq = session.seen_cursor;
+                for c in &claimed {
+                    let pattern = format!("%\"message_id\":\"{}\"%", c.message.id);
+                    if let Some(seq) = conn
+                        .query_row(
+                            "SELECT MAX(event_seq) FROM stream_events
+                             WHERE target_host_id = ?1 AND target_agent_id = ?2
+                               AND event_type = 'message.deliverable'
+                               AND payload_json LIKE ?3",
+                            params![session.host_id, session.agent_id, pattern],
+                            |r| r.get::<_, Option<i64>>(0),
+                        )
+                        .optional()?
+                        .flatten()
+                    {
+                        max_claimed_seq = max_claimed_seq.max(seq);
+                    }
+                }
+                max_claimed_seq
+            };
+
             conn.execute(
                 "UPDATE sessions SET seen_cursor = MAX(seen_cursor, ?1) WHERE agent_id = ?2",
-                params![stream_ev.event_seq, session.agent_id],
+                params![new_cursor, session.agent_id],
             )?;
 
             let claimed_ids: Vec<&str> = claimed.iter().map(|c| c.message.id.as_str()).collect();
@@ -1264,17 +1523,22 @@ impl Database {
                 &json!({
                     "claimed_ids": claimed_ids,
                     "session_tainted": session_tainted,
-                    "seen_cursor": stream_ev.event_seq,
+                    "seen_cursor": new_cursor,
+                    "remaining_unread": remaining_unread,
                 })
                 .to_string(),
             )?;
 
-            Ok(CheckInboxResult {
-                messages: claimed,
-                committed_event_seq: stream_ev.event_seq,
-                stream_events: vec![stream_ev],
-                session_tainted,
-            })
+            let emitted = vec![stream_ev.clone()];
+            Ok((
+                CheckInboxResult {
+                    messages: claimed,
+                    committed_event_seq: stream_ev.event_seq,
+                    stream_events: emitted.clone(),
+                    session_tainted,
+                },
+                emitted,
+            ))
         })
         .await
     }
@@ -1286,97 +1550,119 @@ impl Database {
         message_id: String,
         fence_token: String,
     ) -> Result<AckResult, ApoError> {
+        enum AckOutcome {
+            Completed(Box<AckResult>),
+            Expired,
+        }
+
         let my_addr = format_address(&session.agent_id, &owner);
-        self.write_tx(move |conn| {
-            let now = Utc::now().to_rfc3339();
-            let msg = load_message(conn, &message_id)
-                .map_err(|_| ApoError::NotFound(format!("message not found: {}", message_id)))?;
-            if msg.to_addr != my_addr {
-                return Err(ApoError::Forbidden(
-                    "cannot acknowledge message addressed to another agent".to_string(),
-                ));
-            }
-            let st = load_message_state(conn, &message_id)?;
-            if st.state != "in_progress" {
-                return Err(ApoError::Conflict(format!(
-                    "message {} is in state '{}', expected 'in_progress'",
-                    message_id, st.state
-                )));
-            }
-            if st.claimed_by.as_deref() != Some(session.agent_id.as_str()) {
-                return Err(ApoError::Conflict(
-                    "lease is held by another agent".to_string(),
-                ));
-            }
-            if st.fence_token.as_deref() != Some(fence_token.as_str()) {
-                return Err(ApoError::Conflict(
-                    "stale fence_token: delivery lease was superseded".to_string(),
-                ));
-            }
-            if let Some(ref lu) = st.lease_until {
-                if lu.as_str() <= now.as_str() {
-                    return Err(ApoError::Conflict(
-                        "delivery lease has expired".to_string(),
+        let outcome = self
+            .write_tx_emitting(move |conn| {
+                let now = utc_now_rfc3339();
+                let msg = load_message(conn, &message_id)
+                    .map_err(|_| ApoError::NotFound(format!("message not found: {}", message_id)))?;
+                if msg.to_addr != my_addr {
+                    return Err(ApoError::Forbidden(
+                        "cannot acknowledge message addressed to another agent".to_string(),
                     ));
                 }
-            }
-            if let Some(ref exp) = st.expires_at {
-                if exp.as_str() <= now.as_str() {
-                    expire_message_cas_in_tx(conn, &message_id, &now, "broker")?;
-                    return Err(ApoError::Conflict("message has expired".to_string()));
+                let st = load_message_state(conn, &message_id)?;
+                if st.state != "in_progress" {
+                    return Err(ApoError::Conflict(format!(
+                        "message {} is in state '{}', expected 'in_progress'",
+                        message_id, st.state
+                    )));
                 }
-            }
+                if st.claimed_by.as_deref() != Some(session.agent_id.as_str()) {
+                    return Err(ApoError::Conflict(
+                        "lease is held by another agent".to_string(),
+                    ));
+                }
+                let fence_matches = st
+                    .fence_token
+                    .as_deref()
+                    .is_some_and(|expected| constant_time_eq(expected, &fence_token));
+                if !fence_matches {
+                    return Err(ApoError::Conflict(
+                        "stale fence_token: delivery lease was superseded".to_string(),
+                    ));
+                }
+                if let Some(ref lu) = st.lease_until {
+                    if lu.as_str() <= now.as_str() {
+                        return Err(ApoError::Conflict(
+                            "delivery lease has expired".to_string(),
+                        ));
+                    }
+                }
+                // Item 8: Commit expiry + transition + audit inside write_tx before mapping to Err!
+                if let Some(ref exp) = st.expires_at {
+                    if exp.as_str() <= now.as_str() {
+                        expire_message_cas_in_tx(conn, &message_id, &now, "broker")?;
+                        return Ok((AckOutcome::Expired, Vec::new()));
+                    }
+                }
 
-            let ok = transition_state_cas_in_tx(
-                conn,
-                &message_id,
-                "in_progress",
-                st.version,
-                "completed",
-                &now,
-                &session.agent_id,
-                Some((None, None, None)),
-            )?;
-            if !ok {
-                return Err(ApoError::Conflict("CAS conflict acknowledging message".to_string()));
-            }
+                let ok = transition_state_cas_in_tx(
+                    conn,
+                    &message_id,
+                    "in_progress",
+                    st.version,
+                    "completed",
+                    &now,
+                    &session.agent_id,
+                    Some((None, None, None)),
+                )?;
+                if !ok {
+                    return Err(ApoError::Conflict(
+                        "CAS conflict acknowledging message".to_string(),
+                    ));
+                }
 
-            let unread_count = count_deliverable_for_addr(conn, &my_addr, &now)?;
-            let stream_ev = insert_stream_event_in_tx(
-                conn,
-                &now,
-                "message.acked",
-                Some(&session.host_id),
-                Some(&session.agent_id),
-                &json!({
-                    "message_id": message_id,
-                    "agent_id": session.agent_id,
-                    "unread_count": unread_count,
-                })
-                .to_string(),
-            )?;
+                let unread_count = count_deliverable_for_addr(conn, &my_addr, &now)?;
+                let stream_ev = insert_stream_event_in_tx(
+                    conn,
+                    &now,
+                    "message.acked",
+                    Some(&session.host_id),
+                    Some(&session.agent_id),
+                    &json!({
+                        "message_id": message_id,
+                        "agent_id": session.agent_id,
+                        "unread_count": unread_count,
+                    })
+                    .to_string(),
+                )?;
 
-            append_audit_in_tx(
-                conn,
-                &now,
-                &msg.trace_id,
-                "message.acked",
-                &session.agent_id,
-                &json!({
-                    "message_id": message_id,
-                    "fence_token": fence_token,
-                })
-                .to_string(),
-            )?;
+                append_audit_in_tx(
+                    conn,
+                    &now,
+                    &msg.trace_id,
+                    "message.acked",
+                    &session.agent_id,
+                    &json!({
+                        "message_id": message_id,
+                        "fence_token": fence_token,
+                    })
+                    .to_string(),
+                )?;
 
-            let updated_state = load_message_state(conn, &message_id)?;
-            Ok(AckResult {
-                state: updated_state,
-                committed_event_seq: stream_ev.event_seq,
-                stream_events: vec![stream_ev],
+                let updated_state = load_message_state(conn, &message_id)?;
+                let emitted = vec![stream_ev.clone()];
+                Ok((
+                    AckOutcome::Completed(Box::new(AckResult {
+                        state: updated_state,
+                        committed_event_seq: stream_ev.event_seq,
+                        stream_events: emitted.clone(),
+                    })),
+                    emitted,
+                ))
             })
-        })
-        .await
+            .await?;
+
+        match outcome {
+            AckOutcome::Completed(res) => Ok(*res),
+            AckOutcome::Expired => Err(ApoError::Conflict("message has expired".to_string())),
+        }
     }
 
     pub async fn read_thread(
@@ -1390,7 +1676,7 @@ impl Database {
         let my_addr = format_address(&session.agent_id, &owner);
 
         self.write_tx(move |conn| {
-            let now = Utc::now().to_rfc3339();
+            let now = utc_now_rfc3339();
             let thread: Thread = conn
                 .query_row(
                     "SELECT thread_id, origin_owner, remote_thread_id, tainted, turn_count, next_thread_seq, created_at
@@ -1411,6 +1697,7 @@ impl Database {
                 .optional()?
                 .ok_or_else(|| ApoError::NotFound(format!("thread not found: {}", thread_id)))?;
 
+            // Item 2: Enforce `is_participant` strictly for ALL tiers (no privileged_ops bypass).
             let is_participant: bool = conn.query_row(
                 "SELECT EXISTS(
                     SELECT 1 FROM thread_participants
@@ -1419,9 +1706,9 @@ impl Database {
                 params![thread_id, my_addr],
                 |r| Ok(r.get::<_, i64>(0)? != 0),
             )?;
-            if !is_participant && reader_tier != Tier::PrivilegedOps {
+            if !is_participant {
                 return Err(ApoError::Forbidden(
-                    "not a participant in this thread".to_string(),
+                    "thread_acl_denied: caller is not a participant in this thread".to_string(),
                 ));
             }
 
@@ -1516,8 +1803,87 @@ impl Database {
 
     pub async fn expire_overdue_messages(&self) -> Result<usize, ApoError> {
         self.write_tx(|conn| {
-            let now = Utc::now().to_rfc3339();
+            let now = utc_now_rfc3339();
             expire_overdue_in_tx(conn, &now, "broker")
+        })
+        .await
+    }
+
+    /// Item 19: Sweep overdue `in_progress` delivery leases back to `'delivered'` and emit
+    /// `message.deliverable` `StreamEvent`s so `apo watch` re-notifies / wakes workers.
+    pub async fn sweep_expired_leases(&self, owner: String) -> Result<usize, ApoError> {
+        self.write_tx_emitting(move |conn| {
+            let now = utc_now_rfc3339();
+            let mut stmt = conn.prepare(
+                "SELECT m.id, m.thread_id, m.from_addr, m.to_addr, ms.version
+                 FROM messages m
+                 JOIN message_state ms ON ms.message_id = m.id
+                 WHERE ms.state = 'in_progress'
+                   AND ms.lease_until IS NOT NULL
+                   AND ms.lease_until <= ?1
+                   AND (ms.expires_at IS NULL OR ms.expires_at > ?1)",
+            )?;
+            let expired_leases: Vec<(String, String, String, String, i64)> = stmt
+                .query_map(params![now], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            drop(stmt);
+
+            let mut released = 0usize;
+            let mut emitted = Vec::new();
+            for (msg_id, thread_id, from_addr, to_addr, ver) in expired_leases {
+                let ok = transition_state_cas_in_tx(
+                    conn,
+                    &msg_id,
+                    "in_progress",
+                    ver,
+                    "delivered",
+                    &now,
+                    "broker",
+                    Some((None, None, None)),
+                )?;
+                if !ok {
+                    continue;
+                }
+                released += 1;
+                if let Ok((to_agent_id, target_owner)) = parse_address(&to_addr, &owner) {
+                    if target_owner == owner {
+                        let target_host: Option<String> = conn
+                            .query_row(
+                                "SELECT s.host_id FROM sessions s
+                                 JOIN hosts h ON h.host_id = s.host_id
+                                 WHERE s.agent_id = ?1
+                                   AND h.revoked_at IS NULL
+                                   AND (h.expires_at IS NULL OR h.expires_at > ?2)",
+                                params![to_agent_id, now],
+                                |r| r.get(0),
+                            )
+                            .optional()?;
+                        if let Some(host_id) = target_host {
+                            let unread = count_deliverable_for_addr(conn, &to_addr, &now)?;
+                            let ev = insert_stream_event_in_tx(
+                                conn,
+                                &now,
+                                "message.deliverable",
+                                Some(&host_id),
+                                Some(&to_agent_id),
+                                &json!({
+                                    "message_id": msg_id,
+                                    "thread_id": thread_id,
+                                    "from_addr": from_addr,
+                                    "to_agent_id": to_agent_id,
+                                    "unread_count": unread,
+                                    "redelivered": true,
+                                })
+                                .to_string(),
+                            )?;
+                            emitted.push(ev);
+                        }
+                    }
+                }
+            }
+            Ok((released, emitted))
         })
         .await
     }
@@ -1532,8 +1898,8 @@ impl Database {
         reason: String,
         actor: String,
     ) -> Result<(Halt, StreamEvent), ApoError> {
-        self.write_tx(move |conn| {
-            let now = Utc::now().to_rfc3339();
+        self.write_tx_emitting(move |conn| {
+            let now = utc_now_rfc3339();
             conn.execute(
                 "INSERT INTO halts (scope, reason, halted_at)
                  VALUES (?1, ?2, ?3)
@@ -1544,12 +1910,15 @@ impl Database {
             append_audit_in_tx(conn, &now, &generate_id("trc"), "halt.set", &actor, &details)?;
             let ev = insert_stream_event_in_tx(conn, &now, "halt.set", None, None, &details)?;
             Ok((
-                Halt {
-                    scope,
-                    reason,
-                    halted_at: now,
-                },
-                ev,
+                (
+                    Halt {
+                        scope,
+                        reason,
+                        halted_at: now,
+                    },
+                    ev.clone(),
+                ),
+                vec![ev],
             ))
         })
         .await
@@ -1560,8 +1929,8 @@ impl Database {
         scope: String,
         actor: String,
     ) -> Result<(bool, Option<StreamEvent>), ApoError> {
-        self.write_tx(move |conn| {
-            let now = Utc::now().to_rfc3339();
+        self.write_tx_emitting(move |conn| {
+            let now = utc_now_rfc3339();
             let deleted = conn.execute("DELETE FROM halts WHERE scope = ?1", params![scope])?;
             if deleted > 0 {
                 let details = json!({ "scope": scope }).to_string();
@@ -1575,9 +1944,9 @@ impl Database {
                 )?;
                 let ev =
                     insert_stream_event_in_tx(conn, &now, "halt.resumed", None, None, &details)?;
-                Ok((true, Some(ev)))
+                Ok(((true, Some(ev.clone())), vec![ev]))
             } else {
-                Ok((false, None))
+                Ok(((false, None), Vec::new()))
             }
         })
         .await
@@ -1608,17 +1977,7 @@ impl Database {
     // -------------------------------------------------------------------------
 
     pub async fn get_min_retained_event_seq(&self) -> Result<i64, ApoError> {
-        self.read(|conn| {
-            let val: Option<String> = conn
-                .query_row(
-                    "SELECT value FROM stream_meta WHERE key = 'min_retained_event_seq'",
-                    [],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            Ok(val.and_then(|s| s.parse::<i64>().ok()).unwrap_or(1))
-        })
-        .await
+        self.read(read_min_retained_in_tx).await
     }
 
     pub async fn set_min_retained_event_seq(&self, min_seq: i64) -> Result<(), ApoError> {
@@ -1633,45 +1992,71 @@ impl Database {
         .await
     }
 
-    pub async fn query_host_stream_events(
+    /// Item 6: Read `min_retained_event_seq` and replay rows atomically in a SINGLE read transaction.
+    /// Checks `id >= 0 && id + 1 < min_retained` (handling `Last-Event-ID: 0` cleanly).
+    pub async fn query_host_stream_replay_snapshot(
         &self,
         host_id: String,
-        after_seq: i64,
-    ) -> Result<Vec<StreamEvent>, ApoError> {
+        last_event_id: Option<i64>,
+    ) -> Result<StreamReplaySnapshot, ApoError> {
         self.read(move |conn| {
-            let mut stmt = conn.prepare(
+            let tx = conn.unchecked_transaction()?;
+            let min_retained = read_min_retained_in_tx(&tx)?;
+            let needs_resync = last_event_id.is_some_and(|id| id >= 0 && id + 1 < min_retained);
+            let replay_after = match last_event_id {
+                Some(_) if needs_resync => min_retained - 1,
+                Some(id) => id,
+                None => 0,
+            };
+            let mut stmt = tx.prepare(
                 "SELECT event_seq, ts, event_type, target_host_id, target_agent_id, payload_json
                  FROM stream_events
                  WHERE target_host_id = ?1 AND event_seq > ?2
                  ORDER BY event_seq ASC",
             )?;
-            let rows = stmt.query_map(params![host_id, after_seq], row_to_stream_event)?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r?);
-            }
-            Ok(out)
+            let events: Vec<StreamEvent> = stmt
+                .query_map(params![host_id, replay_after], row_to_stream_event)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            drop(stmt);
+            tx.commit()?;
+            Ok(StreamReplaySnapshot {
+                min_retained_event_seq: min_retained,
+                needs_resync,
+                events,
+            })
         })
         .await
     }
 
-    pub async fn query_control_stream_events(
+    pub async fn query_control_stream_replay_snapshot(
         &self,
-        after_seq: i64,
-    ) -> Result<Vec<StreamEvent>, ApoError> {
+        last_event_id: Option<i64>,
+    ) -> Result<StreamReplaySnapshot, ApoError> {
         self.read(move |conn| {
-            let mut stmt = conn.prepare(
+            let tx = conn.unchecked_transaction()?;
+            let min_retained = read_min_retained_in_tx(&tx)?;
+            let needs_resync = last_event_id.is_some_and(|id| id >= 0 && id + 1 < min_retained);
+            let replay_after = match last_event_id {
+                Some(_) if needs_resync => min_retained - 1,
+                Some(id) => id,
+                None => 0,
+            };
+            let mut stmt = tx.prepare(
                 "SELECT event_seq, ts, event_type, target_host_id, target_agent_id, payload_json
                  FROM stream_events
                  WHERE event_seq > ?1
                  ORDER BY event_seq ASC",
             )?;
-            let rows = stmt.query_map(params![after_seq], row_to_stream_event)?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r?);
-            }
-            Ok(out)
+            let events: Vec<StreamEvent> = stmt
+                .query_map(params![replay_after], row_to_stream_event)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            drop(stmt);
+            tx.commit()?;
+            Ok(StreamReplaySnapshot {
+                min_retained_event_seq: min_retained,
+                needs_resync,
+                events,
+            })
         })
         .await
     }
@@ -1682,9 +2067,10 @@ impl Database {
         owner: String,
     ) -> Result<(i64 /* current_event_seq */, Vec<AgentInboxSummary>), ApoError> {
         self.read(move |conn| {
-            let now = Utc::now().to_rfc3339();
-            let current_seq = current_max_stream_seq(conn)?;
-            let mut stmt = conn.prepare(
+            let tx = conn.unchecked_transaction()?;
+            let now = utc_now_rfc3339();
+            let current_seq = current_max_stream_seq(&tx)?;
+            let mut stmt = tx.prepare(
                 "SELECT agent_id, runtime, runtime_sess_id
                  FROM sessions
                  WHERE host_id = ?1",
@@ -1697,8 +2083,8 @@ impl Database {
             let mut out = Vec::new();
             for (agent_id, runtime, runtime_sess_id) in sessions {
                 let addr = format_address(&agent_id, &owner);
-                let unread_count = count_deliverable_for_addr(conn, &addr, &now)?;
-                let latest_deliverable_seq: i64 = conn.query_row(
+                let unread_count = count_deliverable_for_addr(&tx, &addr, &now)?;
+                let latest_deliverable_seq: i64 = tx.query_row(
                     "SELECT COALESCE(MAX(event_seq), 0)
                      FROM stream_events
                      WHERE target_host_id = ?1 AND target_agent_id = ?2 AND event_type = 'message.deliverable'",
@@ -1713,6 +2099,7 @@ impl Database {
                     latest_deliverable_seq,
                 });
             }
+            tx.commit()?;
             Ok((current_seq, out))
         })
         .await
@@ -1793,7 +2180,7 @@ impl Database {
         let actor = actor.to_string();
         let details_json = details_json.to_string();
         self.write_tx_sync(move |conn| {
-            let now = Utc::now().to_rfc3339();
+            let now = utc_now_rfc3339();
             append_audit_in_tx(conn, &now, &trace_id, &event_type, &actor, &details_json)
                 .map_err(ApoError::Internal)
         })
@@ -1802,18 +2189,25 @@ impl Database {
     pub fn verify_audit_sync(
         &self,
         checkpoint_path: Option<&Path>,
+        trusted_public_hex: Option<&str>,
     ) -> Result<AuditVerifyReport, ApoError> {
         self.read_sync(|conn| {
-            verify_audit_chain(conn, checkpoint_path).map_err(ApoError::Internal)
+            verify_audit_chain(conn, checkpoint_path, trusted_public_hex).map_err(ApoError::Internal)
         })
     }
 
     pub async fn verify_audit(
         &self,
         checkpoint_path: Option<PathBuf>,
+        trusted_public_hex: Option<String>,
     ) -> Result<AuditVerifyReport, ApoError> {
         self.read(move |conn| {
-            verify_audit_chain(conn, checkpoint_path.as_deref()).map_err(ApoError::Internal)
+            verify_audit_chain(
+                conn,
+                checkpoint_path.as_deref(),
+                trusted_public_hex.as_deref(),
+            )
+            .map_err(ApoError::Internal)
         })
         .await
     }
@@ -1848,9 +2242,21 @@ fn derive_agent_id(
                 '-'
             }
         })
+        .take(32)
         .collect();
     let digest = sha256_hex(format!("{}:{}:{}", host_id, runtime, runtime_sess_id).as_bytes());
     format!("{}-{}-{}", clean_label, runtime, &digest[..6])
+}
+
+fn read_min_retained_in_tx(conn: &Connection) -> Result<i64, ApoError> {
+    let val: Option<String> = conn
+        .query_row(
+            "SELECT value FROM stream_meta WHERE key = 'min_retained_event_seq'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(val.and_then(|s| s.parse::<i64>().ok()).unwrap_or(1))
 }
 
 fn row_to_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
@@ -1993,18 +2399,65 @@ fn resolve_and_advance_thread_in_tx(
     sender_tier: Tier,
     sender_tainted: bool,
     target_tier: Option<Tier>,
+    is_reply: bool,
+    max_turn_count: i64,
     now: &str,
 ) -> Result<(String, i64, bool), ApoError> {
     if let Some(tid) = requested_thread_id {
-        let existing: Option<(i64, bool)> = conn
+        let existing: Option<(i64, i64, bool)> = conn
             .query_row(
-                "SELECT next_thread_seq, tainted FROM threads WHERE thread_id = ?1",
+                "SELECT next_thread_seq, turn_count, tainted FROM threads WHERE thread_id = ?1",
                 params![tid],
-                |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)),
             )
             .optional()?;
-        let (seq, already_tainted) = existing
+        let (seq, turn_count, already_tainted) = existing
             .ok_or_else(|| ApoError::NotFound(format!("thread not found: {}", tid)))?;
+
+        // Item 2: Require `from_addr` ALREADY in `thread_participants` (no self-enrollment).
+        let sender_in_thread: bool = conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM thread_participants
+                WHERE thread_id = ?1 AND participant_addr = ?2
+             )",
+            params![tid, from_addr],
+            |r| Ok(r.get::<_, i64>(0)? != 0),
+        )?;
+        if !sender_in_thread {
+            return Err(ApoError::Forbidden(
+                "thread_acl_denied: sender is not a participant in requested thread".to_string(),
+            ));
+        }
+
+        // Item 2: If adding a new participant to an existing thread, verify send policy without reply exemption.
+        let target_in_thread: bool = conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM thread_participants
+                WHERE thread_id = ?1 AND participant_addr = ?2
+             )",
+            params![tid, to_addr],
+            |r| Ok(r.get::<_, i64>(0)? != 0),
+        )?;
+        if !target_in_thread {
+            let (_, target_owner) = parse_address(to_addr, owner)?;
+            check_send_policy(
+                sender_tier,
+                sender_tainted,
+                &target_owner,
+                owner,
+                target_tier,
+                false,
+            )?;
+        }
+
+        // Item 9: Enforce turn_count ceiling
+        if turn_count >= max_turn_count {
+            return Err(ApoError::Forbidden(format!(
+                "turn_count ceiling exceeded ({} >= {})",
+                turn_count, max_turn_count
+            )));
+        }
+
         let new_tainted =
             compute_tainted_flag(sender_tier, sender_tainted, target_tier, already_tainted);
         conn.execute(
@@ -2015,10 +2468,16 @@ fn resolve_and_advance_thread_in_tx(
              WHERE thread_id = ?2",
             params![if new_tainted { 1i64 } else { 0i64 }, tid],
         )?;
-        ensure_thread_participant(conn, tid, owner, from_addr)?;
-        ensure_thread_participant(conn, tid, owner, to_addr)?;
+        if !is_reply && !target_in_thread {
+            ensure_thread_participant(conn, tid, owner, to_addr)?;
+        }
         Ok((tid.to_string(), seq, new_tainted))
     } else {
+        if max_turn_count <= 0 {
+            return Err(ApoError::Forbidden(
+                "turn_count ceiling exceeded".to_string(),
+            ));
+        }
         let tid = generate_id("thr");
         let tainted = compute_tainted_flag(sender_tier, sender_tainted, target_tier, false);
         conn.execute(
@@ -2046,7 +2505,20 @@ fn ensure_thread_participant(
     Ok(())
 }
 
-/// Normal Transition CAS matching RFC-0001 Section 8.3.
+/// Valid forward state-machine edges; terminal states (`completed`, `rejected`, `expired`) are strictly absorbing.
+pub fn is_valid_state_transition(from: &str, to: &str) -> bool {
+    match from {
+        "queued" => matches!(to, "pending_approval" | "delivered" | "rejected" | "expired"),
+        "pending_approval" => matches!(to, "delivered" | "rejected" | "expired"),
+        "delivered" => matches!(to, "in_progress" | "completed" | "rejected" | "expired"),
+        // `in_progress -> in_progress` allows expired-lease re-claim with fresh fence_token;
+        // `in_progress -> delivered` allows lease sweeper redelivery.
+        "in_progress" => matches!(to, "in_progress" | "delivered" | "completed" | "rejected" | "expired"),
+        _ => false,
+    }
+}
+
+/// Normal Transition CAS matching RFC-0001 Section 8.3 with absorbing terminal states & edge check.
 #[allow(clippy::too_many_arguments)]
 fn transition_state_cas_in_tx(
     conn: &Connection,
@@ -2058,12 +2530,17 @@ fn transition_state_cas_in_tx(
     actor: &str,
     lease_update: Option<(Option<String>, Option<String>, Option<String>)>,
 ) -> Result<bool, ApoError> {
+    if !is_valid_state_transition(expected_state, next_state) {
+        return Ok(false);
+    }
+
     let updated = if let Some((claimed_by, lease_until, fence_token)) = lease_update {
         conn.execute(
             "UPDATE message_state
              SET state = ?1, version = version + 1, updated_at = ?2,
                  claimed_by = ?3, lease_until = ?4, fence_token = ?5
              WHERE message_id = ?6 AND state = ?7 AND version = ?8
+               AND state NOT IN ('completed', 'rejected', 'expired')
                AND (expires_at IS NULL OR expires_at > ?2)",
             params![
                 next_state,
@@ -2081,6 +2558,7 @@ fn transition_state_cas_in_tx(
             "UPDATE message_state
              SET state = ?1, version = version + 1, updated_at = ?2
              WHERE message_id = ?3 AND state = ?4 AND version = ?5
+               AND state NOT IN ('completed', 'rejected', 'expired')
                AND (expires_at IS NULL OR expires_at > ?2)",
             params![next_state, now, message_id, expected_state, expected_version],
         )?
@@ -2169,6 +2647,7 @@ fn expire_overdue_in_tx(conn: &Connection, now: &str, actor: &str) -> Result<usi
     Ok(expired_count)
 }
 
+/// Deliverable messages for an address: strictly `state = 'delivered'` or expired `in_progress` lease.
 fn count_deliverable_for_addr(conn: &Connection, addr: &str, now: &str) -> Result<i64, ApoError> {
     let count: i64 = conn.query_row(
         "SELECT COUNT(*)
@@ -2176,7 +2655,7 @@ fn count_deliverable_for_addr(conn: &Connection, addr: &str, now: &str) -> Resul
          JOIN message_state ms ON ms.message_id = m.id
          WHERE m.to_addr = ?1
            AND (
-                ms.state IN ('queued', 'delivered')
+                ms.state = 'delivered'
                 OR (ms.state = 'in_progress' AND ms.lease_until IS NOT NULL AND ms.lease_until <= ?2)
            )
            AND (ms.expires_at IS NULL OR ms.expires_at > ?2)",

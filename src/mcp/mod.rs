@@ -111,6 +111,7 @@ where
         let req = match parsed {
             Ok(r) => r,
             Err(e) => {
+                // JSON-RPC 2.0 Section 5: parse error ALWAYS serializes `"id": null`.
                 let err_resp = JsonRpcResponse::err(
                     None,
                     -32700,
@@ -125,7 +126,20 @@ where
             }
         };
 
-        let is_notification = req.id.is_none() && req.method.starts_with("notifications/");
+        // JSON-RPC 2.0 Section 4.1: any message with omitted/absent `id` is a Notification
+        // and MUST NOT produce any stdout response.
+        let is_notification = req.id.is_none();
+
+        // Short-circuit lifecycle notifications locally without an unnecessary HTTP round-trip.
+        if is_notification
+            && matches!(
+                req.method.as_str(),
+                "notifications/initialized" | "notifications/cancelled"
+            )
+        {
+            continue;
+        }
+
         let resp =
             forward_mcp_request(&client, &config.hub.url, &host_token, &watch_sock, &req).await;
 

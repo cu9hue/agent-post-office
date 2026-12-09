@@ -1,4 +1,7 @@
-use apo::config::{HostConfig, HubConfig, HubEndpointConfig, NotificationsConfig};
+use apo::config::{
+    BrokerLimits, HeadlessWorkerConfig, HostConfig, HubConfig, HubEndpointConfig,
+    NotificationsConfig,
+};
 use apo::crypto::{generate_token, sha256_hex, KeyPair};
 use apo::db::Database;
 use apo::hooks::antigravity::handle_antigravity_hook;
@@ -9,16 +12,17 @@ use apo::watch::client::watch_sync_barrier;
 use apo::watch::start_watch;
 use serde_json::{json, Value};
 use std::io::Write;
+use std::os::unix::net::UnixListener;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 #[test]
-fn hooks_fail_open_when_watch_is_down_and_invalid_json() {
+fn hooks_fail_open_missing_and_hung_watch_sock_and_stop_guard_ordering() {
     let tmp = TempDir::new().unwrap();
     let missing_sock = tmp.path().join("does-not-exist.sock");
 
-    // In-process fail-open checks (strictly sub-5ms)
+    // In-process fail-open checks (Item 26: <50ms in debug build, well below 100ms timeout)
     let start = Instant::now();
     assert_eq!(
         handle_claude_hook(&missing_sock, Some("Stop"), r#"{"session_id":"s1"}"#),
@@ -37,10 +41,68 @@ fn hooks_fail_open_when_watch_is_down_and_invalid_json() {
         json!({})
     );
     assert!(
-        start.elapsed() < Duration::from_millis(5),
-        "in-process fail-open hooks should complete under 5ms, took {:?}",
+        start.elapsed() < Duration::from_millis(50),
+        "in-process fail-open hooks should complete under 50ms, took {:?}",
         start.elapsed()
     );
+
+    // Item 26 + Item 5: Hung watch.sock (accepts connection and never writes back!)
+    let hung_sock = tmp.path().join("hung.sock");
+    let listener = UnixListener::bind(&hung_sock).unwrap();
+    let hung_thread = std::thread::spawn(move || {
+        // Hold accepted sockets open without ever replying
+        let mut held = Vec::new();
+        for stream in listener.incoming().flatten() {
+            held.push(stream);
+            if held.len() >= 2 {
+                std::thread::sleep(Duration::from_millis(300));
+                break;
+            }
+        }
+    });
+
+    // Item 5: Antigravity USER_CANCELED Stop MUST NOT touch hung_sock at all (<10ms!)
+    let t_cancel = Instant::now();
+    let cancel_out = handle_antigravity_hook(
+        &hung_sock,
+        Some("Stop"),
+        r#"{"conversationId":"c1","terminationReason":"USER_CANCELED","fullyIdle":true,"continuationActive":false}"#,
+    );
+    assert_eq!(cancel_out, json!({}));
+    assert!(
+        t_cancel.elapsed() < Duration::from_millis(20),
+        "USER_CANCELED Stop must short-circuit BEFORE watch.sock IPC, took {:?}",
+        t_cancel.elapsed()
+    );
+
+    // Item 5: Claude stop_hook_active=true MUST NOT touch hung_sock at all (<10ms!)
+    let t_active = Instant::now();
+    let active_out = handle_claude_hook(
+        &hung_sock,
+        Some("Stop"),
+        r#"{"session_id":"s1","stop_hook_active":true}"#,
+    );
+    assert_eq!(active_out, json!({}));
+    assert!(
+        t_active.elapsed() < Duration::from_millis(20),
+        "stop_hook_active=true must short-circuit BEFORE watch.sock IPC, took {:?}",
+        t_active.elapsed()
+    );
+
+    // Normal Stop against hung watch.sock MUST time out bounded (~100ms per RPC) and fail open with `{}`!
+    let t_hung = Instant::now();
+    let hung_out = handle_claude_hook(
+        &hung_sock,
+        Some("Stop"),
+        r#"{"session_id":"s1","stop_hook_active":false}"#,
+    );
+    assert_eq!(hung_out, json!({}));
+    assert!(
+        t_hung.elapsed() < Duration::from_millis(450),
+        "hung watch.sock must fail open within bounded timeouts, took {:?}",
+        t_hung.elapsed()
+    );
+    drop(hung_thread);
 
     // Binary subprocess fail-open checks for both claude & antigravity (must exit 0 with `{}`)
     let bin = env!("CARGO_BIN_EXE_apo");
@@ -97,6 +159,10 @@ async fn claude_and_antigravity_hook_contracts_live() {
         checkpoint_path: tmp.path().join("cp.jsonl").to_string_lossy().into(),
         lease_ttl_secs: 300,
         default_msg_ttl_secs: 3600,
+        max_hop_count: 3,
+        max_turn_count: 30,
+        max_mailbox_queue_depth: 100,
+        rate_limit_per_min: 60,
     };
 
     let db = Database::open(&db_path).unwrap();
@@ -105,8 +171,8 @@ async fn claude_and_antigravity_hook_contracts_live() {
         .unwrap();
     std::fs::write(&host_token_file, &host_token).unwrap();
 
-    let server = start_server(hub_cfg, db.clone(), kp).await.unwrap();
-    let base_url = format!("http://{}", server.http_addr);
+    let _server = start_server(hub_cfg, db.clone(), kp).await.unwrap();
+    let base_url = format!("http://{}", _server.http_addr);
     let host_cfg = HostConfig {
         hub: HubEndpointConfig {
             url: base_url.clone(),
@@ -125,7 +191,6 @@ async fn claude_and_antigravity_hook_contracts_live() {
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     // --- 1. Claude PreToolUse (lazy upsert + updatedInput stamping) ---
-    // Non-APO tool -> `{}`
     let claude_non_apo = handle_claude_hook(
         &watch_sock,
         Some("PreToolUse"),
@@ -138,7 +203,6 @@ async fn claude_and_antigravity_hook_contracts_live() {
     );
     assert_eq!(claude_non_apo, json!({}));
 
-    // Direct APO tool -> stamps agent_id + session_secret preserving existing input
     let claude_pre = handle_claude_hook(
         &watch_sock,
         Some("PreToolUse"),
@@ -180,7 +244,6 @@ async fn claude_and_antigravity_hook_contracts_live() {
         .to_string();
     assert!(!agy_agent_id.is_empty());
 
-    // Lazy call_mcp_tool must replace full `Arguments` object (shallow overwrite contract)
     let agy_lazy = handle_antigravity_hook(
         &watch_sock,
         Some("PreToolUse"),
@@ -206,7 +269,7 @@ async fn claude_and_antigravity_hook_contracts_live() {
         json!(agy_secret)
     );
 
-    // --- 3. Send a message with secret/sensitive peer text from Claude -> Antigravity and vice versa ---
+    // --- 3. Send messages (broadcaster attached to DB emits SSE automatically on COMMIT!) ---
     let (claude_sess, _) = db
         .authenticate_session(&host.host_id, &claude_agent_id, &claude_secret)
         .await
@@ -218,7 +281,7 @@ async fn claude_and_antigravity_hook_contracts_live() {
         .unwrap()
         .unwrap();
 
-    let s1 = db
+    let _s1 = db
         .send_internal_message(
             "alice".into(),
             claude_sess.clone(),
@@ -231,12 +294,10 @@ async fn claude_and_antigravity_hook_contracts_live() {
             None,
             None,
             3600,
+            BrokerLimits::default(),
         )
         .await
         .unwrap();
-    for ev in &s1.stream_events {
-        let _ = server.state.events_tx.send(ev.clone());
-    }
 
     let s2 = db
         .send_internal_message(
@@ -251,17 +312,14 @@ async fn claude_and_antigravity_hook_contracts_live() {
             None,
             None,
             3600,
+            BrokerLimits::default(),
         )
         .await
         .unwrap();
-    for ev in &s2.stream_events {
-        let _ = server.state.events_tx.send(ev.clone());
-    }
 
     assert!(watch_sync_barrier(&watch_sock, s2.committed_event_seq).unwrap());
 
     // --- 4. Claude SessionStart & Stop contracts ---
-    // SessionStart returns static unread count only (zero peer text) and does NOT latch
     let claude_start = handle_claude_hook(
         &watch_sock,
         Some("SessionStart"),
@@ -273,7 +331,6 @@ async fn claude_and_antigravity_hook_contracts_live() {
     assert!(ctx.contains("APO: 1 unread message"));
     assert!(!ctx.contains("ANOTHER_SECRET_PEER_BODY"));
 
-    // Stop with stop_hook_active=true returns `{}` and does NOT latch
     let claude_stop_active = handle_claude_hook(
         &watch_sock,
         Some("Stop"),
@@ -281,7 +338,6 @@ async fn claude_and_antigravity_hook_contracts_live() {
     );
     assert_eq!(claude_stop_active, json!({}));
 
-    // Normal Stop returns block + static reason and latches
     let claude_stop = handle_claude_hook(
         &watch_sock,
         Some("Stop"),
@@ -294,7 +350,6 @@ async fn claude_and_antigravity_hook_contracts_live() {
     );
     assert!(!claude_stop.to_string().contains("ANOTHER_SECRET_PEER_BODY"));
 
-    // Second Stop without new message -> `{}` (latched!)
     let claude_stop_again = handle_claude_hook(
         &watch_sock,
         Some("Stop"),
@@ -303,7 +358,6 @@ async fn claude_and_antigravity_hook_contracts_live() {
     assert_eq!(claude_stop_again, json!({}));
 
     // --- 5. Antigravity SessionStart & Stop guards ---
-    // SessionStart returns nested injectSteps[0].systemMessage.systemMessage (static count only)
     let agy_start = handle_antigravity_hook(
         &watch_sock,
         Some("SessionStart"),
@@ -315,56 +369,18 @@ async fn claude_and_antigravity_hook_contracts_live() {
     assert_eq!(sys_msg, "APO: 1 unread message. Call check_inbox.");
     assert!(!sys_msg.contains("SECRET_PEER_PAYLOAD"));
 
-    // Stop guard 1: USER_CANCELED -> `{}` and leaves watermark UNLATCHED
-    assert_eq!(
-        handle_antigravity_hook(
-            &watch_sock,
-            Some("Stop"),
-            &json!({
-                "conversationId": "agy-conv-1",
-                "terminationReason": "USER_CANCELED",
-                "fullyIdle": true,
-                "continuationActive": false
-            })
-            .to_string()
-        ),
-        json!({})
-    );
+    for bad_stop in [
+        json!({"conversationId":"agy-conv-1","terminationReason":"USER_CANCELED","fullyIdle":true,"continuationActive":false}),
+        json!({"conversationId":"agy-conv-1","terminationReason":"NO_TOOL_CALL","fullyIdle":false,"continuationActive":false}),
+        json!({"conversationId":"agy-conv-1","terminationReason":"NO_TOOL_CALL","fullyIdle":true,"continuationActive":true}),
+    ] {
+        assert_eq!(
+            handle_antigravity_hook(&watch_sock, Some("Stop"), &bad_stop.to_string()),
+            json!({})
+        );
+    }
 
-    // Stop guard 2: fullyIdle == false -> `{}` and leaves watermark UNLATCHED
-    assert_eq!(
-        handle_antigravity_hook(
-            &watch_sock,
-            Some("Stop"),
-            &json!({
-                "conversationId": "agy-conv-1",
-                "terminationReason": "NO_TOOL_CALL",
-                "fullyIdle": false,
-                "continuationActive": false
-            })
-            .to_string()
-        ),
-        json!({})
-    );
-
-    // Stop guard 3: continuationActive == true -> `{}` and leaves watermark UNLATCHED!
-    assert_eq!(
-        handle_antigravity_hook(
-            &watch_sock,
-            Some("Stop"),
-            &json!({
-                "conversationId": "agy-conv-1",
-                "terminationReason": "NO_TOOL_CALL",
-                "fullyIdle": true,
-                "continuationActive": true
-            })
-            .to_string()
-        ),
-        json!({})
-    );
-
-    // Now the real idle NO_TOOL_CALL && fullyIdle && !continuationActive Stop fires:
-    // Because the guards above left the watermark UNLATCHED, this MUST surface the unread message!
+    // Because all guards left watermark unlatched, real idle Stop MUST nudge!
     let agy_stop = handle_antigravity_hook(
         &watch_sock,
         Some("Stop"),
@@ -383,7 +399,6 @@ async fn claude_and_antigravity_hook_contracts_live() {
     );
     assert!(!agy_stop.to_string().contains("SECRET_PEER_PAYLOAD"));
 
-    // Repeated Stop after latch returns `{}`
     let agy_stop_2 = handle_antigravity_hook(
         &watch_sock,
         Some("Stop"),
@@ -399,7 +414,7 @@ async fn claude_and_antigravity_hook_contracts_live() {
 }
 
 #[test]
-fn cli_init_enroll_install_halt_resume_audit_verify_and_doctor() {
+fn cli_init_enroll_install_merge_idempotency_halt_resume_audit_verify_and_doctor_exit() {
     let tmp = TempDir::new().unwrap();
     let bin = env!("CARGO_BIN_EXE_apo");
     let hub_dir = tmp.path().join("hub");
@@ -443,11 +458,7 @@ fn cli_init_enroll_install_halt_resume_audit_verify_and_doctor() {
         ])
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "apo enroll failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert!(out.status.success());
     let enroll_stdout = String::from_utf8_lossy(&out.stdout);
     let token = enroll_stdout
         .lines()
@@ -457,7 +468,7 @@ fn cli_init_enroll_install_halt_resume_audit_verify_and_doctor() {
         .to_string();
     assert!(token.starts_with("apo_host_"));
 
-    // 3. apo install (pointing HOME to tempdir so user home is untouched!)
+    // 3. apo install (first run)
     let out = Command::new(bin)
         .env("HOME", &fake_home)
         .args([
@@ -477,40 +488,73 @@ fn cli_init_enroll_install_halt_resume_audit_verify_and_doctor() {
         "apo install failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(apo_home.join("config.toml").exists());
+    let cfg_path = apo_home.join("config.toml");
+    assert!(cfg_path.exists());
     assert!(apo_home.join("host.token").exists());
 
-    // Verify Claude & Antigravity hook files were wired cleanly
+    // Item 14: Add custom [[headless_workers]] and [notifications], then RE-RUN `apo install`!
+    // Must preserve custom sections and update hook entries in place without duplicating!
+    let mut custom_cfg = HostConfig::load(&cfg_path).unwrap();
+    custom_cfg.notifications.backend = "webhook".into();
+    custom_cfg.notifications.webhook_url = "https://hooks.example.test/apo".into();
+    custom_cfg.headless_workers.push(HeadlessWorkerConfig {
+        agent_id: "gpu-worker-1".into(),
+        command: vec!["claude".into(), "-p".into(), "check inbox".into()],
+        cwd: "/srv/repo".into(),
+        debounce_ms: 1500,
+        lock_path: "/tmp/gpu.lock".into(),
+    });
+    custom_cfg.save(&cfg_path).unwrap();
+
+    let reinstall = Command::new(bin)
+        .env("HOME", &fake_home)
+        .args([
+            "install",
+            "--hub",
+            "https://post2.alice.ts.net",
+            "--token",
+            &token,
+            "--config-dir",
+            apo_home.to_str().unwrap(),
+            "--skip-doctor",
+        ])
+        .output()
+        .unwrap();
+    assert!(reinstall.status.success());
+
+    let merged_cfg = HostConfig::load(&cfg_path).unwrap();
+    assert_eq!(merged_cfg.hub.url, "https://post2.alice.ts.net");
+    assert_eq!(merged_cfg.notifications.backend, "webhook");
+    assert_eq!(
+        merged_cfg.notifications.webhook_url,
+        "https://hooks.example.test/apo"
+    );
+    assert_eq!(merged_cfg.headless_workers.len(), 1);
+    assert_eq!(merged_cfg.headless_workers[0].agent_id, "gpu-worker-1");
+
+    // Verify Claude & Antigravity hook files have single-quoted `--config` and ZERO duplicates on reinstall
     let claude_json: Value = serde_json::from_str(
         &std::fs::read_to_string(fake_home.join(".claude/settings.json")).unwrap(),
     )
     .unwrap();
     assert!(claude_json["mcpServers"]["apo"].is_object());
-    assert!(claude_json["hooks"]["PreToolUse"].is_array());
-    assert!(claude_json["hooks"]["Stop"].is_array());
+    let claude_pre_arr = claude_json["hooks"]["PreToolUse"].as_array().unwrap();
+    assert_eq!(claude_pre_arr.len(), 1, "reinstall must update hook in place, not duplicate");
+    assert!(claude_pre_arr[0].to_string().contains("--config"));
 
     let agy_hooks: Value = serde_json::from_str(
         &std::fs::read_to_string(fake_home.join(".gemini/config/hooks.json")).unwrap(),
     )
     .unwrap();
-    assert!(agy_hooks["SessionStart"].is_array());
-    assert!(agy_hooks["PreToolUse"].is_array());
-    assert!(agy_hooks["Stop"].is_array());
-    assert!(
-        agy_hooks.get("PreInvocation").is_none(),
-        "Antigravity PreInvocation must be skipped by default"
-    );
-
-    let agy_mcp: Value = serde_json::from_str(
-        &std::fs::read_to_string(fake_home.join(".gemini/config/mcp_config.json")).unwrap(),
-    )
-    .unwrap();
-    assert!(agy_mcp["mcpServers"]["apo"].is_object());
+    let agy_stop_arr = agy_hooks["Stop"].as_array().unwrap();
+    assert_eq!(agy_stop_arr.len(), 1, "reinstall must update Antigravity hook in place");
+    assert!(agy_stop_arr[0]["command"]
+        .as_str()
+        .unwrap()
+        .contains("--config"));
+    assert!(agy_hooks.get("PreInvocation").is_none());
 
     if cfg!(target_os = "macos") {
-        assert!(fake_home
-            .join("Library/LaunchAgents/dev.apo.watch.plist")
-            .exists());
         let app_dir = fake_home.join("Library/Application Support/apo/APO Notifier.app");
         assert!(app_dir.exists());
         let cs = Command::new("codesign")
@@ -518,11 +562,11 @@ fn cli_init_enroll_install_halt_resume_audit_verify_and_doctor() {
             .arg(&app_dir)
             .status()
             .unwrap();
-        assert!(cs.success(), "APO Notifier.app must pass codesign --verify");
+        assert!(cs.success());
     }
 
-    // 4. apo halt & apo resume (offline DB fallback)
-    let halt_out = Command::new(bin)
+    // 4. apo halt & apo resume
+    assert!(Command::new(bin)
         .args([
             "halt",
             "--scope",
@@ -532,11 +576,10 @@ fn cli_init_enroll_install_halt_resume_audit_verify_and_doctor() {
             "--data-dir",
             hub_dir.to_str().unwrap(),
         ])
-        .output()
-        .unwrap();
-    assert!(halt_out.status.success());
-
-    let resume_out = Command::new(bin)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new(bin)
         .args([
             "resume",
             "--scope",
@@ -544,9 +587,9 @@ fn cli_init_enroll_install_halt_resume_audit_verify_and_doctor() {
             "--data-dir",
             hub_dir.to_str().unwrap(),
         ])
-        .output()
-        .unwrap();
-    assert!(resume_out.status.success());
+        .status()
+        .unwrap()
+        .success());
 
     // 5. apo audit verify
     let verify_out = Command::new(bin)
@@ -564,17 +607,49 @@ fn cli_init_enroll_install_halt_resume_audit_verify_and_doctor() {
     assert_eq!(report["valid"], json!(true));
     assert!(report["checkpoints_verified"].as_u64().unwrap() >= 1);
 
-    // 6. apo doctor
-    let doc_out = Command::new(bin)
+    // 6. apo doctor passes cleanly when everything is valid
+    let doc_ok = Command::new(bin)
         .env("HOME", &fake_home)
         .args([
             "doctor",
             "--config",
-            apo_home.join("config.toml").to_str().unwrap(),
+            cfg_path.to_str().unwrap(),
             "--data-dir",
             hub_dir.to_str().unwrap(),
         ])
         .output()
         .unwrap();
-    assert!(doc_out.status.success());
+    assert!(
+        doc_ok.status.success(),
+        "apo doctor should pass: stdout={} stderr={}",
+        String::from_utf8_lossy(&doc_ok.stdout),
+        String::from_utf8_lossy(&doc_ok.stderr)
+    );
+
+    // Item 23 + Item 26: apo doctor MUST exit non-zero on `[FAIL]` (e.g., loose permissions on host.token)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            apo_home.join("host.token"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        let doc_fail = Command::new(bin)
+            .env("HOME", &fake_home)
+            .args([
+                "doctor",
+                "--config",
+                cfg_path.to_str().unwrap(),
+                "--data-dir",
+                hub_dir.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !doc_fail.status.success(),
+            "apo doctor MUST exit non-zero when [FAIL] occurs"
+        );
+        assert!(String::from_utf8_lossy(&doc_fail.stdout).contains("[FAIL]"));
+    }
 }

@@ -1,6 +1,6 @@
 use crate::config::{HostConfig, HubEndpointConfig, NotificationsConfig};
-use crate::crypto::{set_dir_mode_0700, set_file_mode_0600};
-use anyhow::{Context, Result};
+use crate::crypto::{generate_id, set_dir_mode_0700, write_secret_file_0600};
+use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -29,28 +29,69 @@ pub struct InstallSummary {
     pub notifier_app_path: Option<PathBuf>,
 }
 
+/// POSIX single-quote escaping (`'` -> `'\''`) for hook command strings.
+pub fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn validate_no_newlines(label: &str, value: &str) -> Result<()> {
+    if value.contains('\n') || value.contains('\r') {
+        return Err(anyhow!("{} must not contain newline characters", label));
+    }
+    Ok(())
+}
+
+fn write_json_atomic(path: &Path, value: &Value) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("json.tmp.{}", generate_id("cfg")));
+    let body = serde_json::to_string_pretty(value)?;
+    std::fs::write(&tmp, body)?;
+    std::fs::rename(&tmp, path)
+        .with_context(|| format!("atomically write {}", path.display()))?;
+    Ok(())
+}
+
 pub fn run_install(opts: &InstallOptions) -> Result<InstallSummary> {
+    validate_no_newlines("apo_bin", &opts.apo_bin)?;
+    validate_no_newlines("hub_url", &opts.hub_url)?;
+
     std::fs::create_dir_all(&opts.apo_home)?;
     set_dir_mode_0700(&opts.apo_home)?;
 
+    // Item 13: Create host.token atomically with 0600 before writing bytes.
     let token_path = opts.apo_home.join("host.token");
-    std::fs::write(&token_path, format!("{}\n", opts.token.trim()))?;
-    set_file_mode_0600(&token_path)?;
+    write_secret_file_0600(&token_path, format!("{}\n", opts.token.trim()).as_bytes())?;
 
     let watch_sock = opts.apo_home.join("watch.sock");
     let state_db = opts.apo_home.join("watch-state.db");
     let config_path = opts.apo_home.join("config.toml");
+    validate_no_newlines("config_path", &config_path.to_string_lossy())?;
 
-    let cfg = HostConfig {
-        hub: HubEndpointConfig {
+    // Item 14: Load-and-patch existing config.toml so `[[headless_workers]]` & `[notifications]` are preserved!
+    let cfg = if config_path.exists() {
+        let mut existing = HostConfig::load(&config_path)?;
+        existing.hub = HubEndpointConfig {
             url: opts.hub_url.trim_end_matches('/').to_string(),
             public_authority: opts.public_authority.clone(),
             host_token_file: token_path.to_string_lossy().to_string(),
             watch_socket: watch_sock.to_string_lossy().to_string(),
             state_db: state_db.to_string_lossy().to_string(),
-        },
-        notifications: NotificationsConfig::default(),
-        headless_workers: Vec::new(),
+        };
+        existing
+    } else {
+        HostConfig {
+            hub: HubEndpointConfig {
+                url: opts.hub_url.trim_end_matches('/').to_string(),
+                public_authority: opts.public_authority.clone(),
+                host_token_file: token_path.to_string_lossy().to_string(),
+                watch_socket: watch_sock.to_string_lossy().to_string(),
+                state_db: state_db.to_string_lossy().to_string(),
+            },
+            notifications: NotificationsConfig::default(),
+            headless_workers: Vec::new(),
+        }
     };
     cfg.save(&config_path)?;
 
@@ -91,6 +132,10 @@ pub fn write_watch_service(
     apo_bin: &str,
     config_path: &Path,
 ) -> Result<PathBuf> {
+    validate_no_newlines("apo_bin", apo_bin)?;
+    let cfg_str = config_path.to_string_lossy();
+    validate_no_newlines("config_path", &cfg_str)?;
+
     if cfg!(target_os = "macos") {
         let dir = user_home.join("Library/LaunchAgents");
         std::fs::create_dir_all(&dir)?;
@@ -123,7 +168,7 @@ pub fn write_watch_service(
 </plist>
 "#,
             apo_bin = xml_escape(apo_bin),
-            cfg = xml_escape(&config_path.to_string_lossy()),
+            cfg = xml_escape(&cfg_str),
             stdout = xml_escape(&log_dir.join("watch.out.log").to_string_lossy()),
             stderr = xml_escape(&log_dir.join("watch.err.log").to_string_lossy()),
         );
@@ -133,28 +178,35 @@ pub fn write_watch_service(
         let dir = user_home.join(".config/systemd/user");
         std::fs::create_dir_all(&dir)?;
         let unit_path = dir.join("apo-watch.service");
+        let q_bin = systemd_quote(apo_bin);
+        let q_cfg = systemd_quote(&cfg_str);
         let unit = format!(
             r#"[Unit]
 Description=Agent Post Office (apo watch)
 After=network-online.target
 
 [Service]
-ExecStart={apo_bin} watch --config {cfg}
+ExecStart={q_bin} watch --config {q_cfg}
 Restart=always
 RestartSec=2
 
 [Install]
 WantedBy=default.target
 "#,
-            apo_bin = apo_bin,
-            cfg = config_path.display(),
         );
         std::fs::write(&unit_path, unit)?;
         Ok(unit_path)
     }
 }
 
+fn systemd_quote(s: &str) -> String {
+    let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{}\"", escaped)
+}
+
 /// Wire `apo mcp` and `SessionStart`/`PreToolUse`/`Stop` hooks into `~/.claude/settings.json`.
+/// Item 14: Single-quotes paths, passes `--config`, updates existing APO hook entries in place,
+/// and writes atomically.
 pub fn configure_claude_code(
     user_home: &Path,
     apo_bin: &str,
@@ -177,10 +229,13 @@ pub fn configure_claude_code(
         }),
     );
 
-    // Register SessionStart, PreToolUse, Stop hooks without duplicating on re-run
+    let quoted_bin = shell_single_quote(apo_bin);
+    let quoted_cfg = shell_single_quote(&config_path.to_string_lossy());
+
+    // Register or update in place SessionStart, PreToolUse, Stop hooks
     let hooks = ensure_object_field(&mut root, "hooks");
     for event in ["SessionStart", "PreToolUse", "Stop"] {
-        let cmd = format!("{} hook claude {}", apo_bin, event);
+        let cmd = format!("{} hook claude {} --config {}", quoted_bin, event, quoted_cfg);
         let entry = json!({
             "matcher": "",
             "hooks": [{ "type": "command", "command": cmd }]
@@ -189,17 +244,18 @@ pub fn configure_claude_code(
             .entry(event.to_string())
             .or_insert_with(|| Value::Array(Vec::new()));
         if let Some(list) = arr.as_array_mut() {
-            let already = list.iter().any(|item| {
-                item.to_string().contains("hook claude")
-                    && item.to_string().contains(event)
-            });
-            if !already {
+            if let Some(existing) = list.iter_mut().find(|item| {
+                let s = item.to_string();
+                s.contains("hook claude") && s.contains(event)
+            }) {
+                *existing = entry;
+            } else {
                 list.push(entry);
             }
         }
     }
 
-    std::fs::write(&settings_path, serde_json::to_string_pretty(&root)?)?;
+    write_json_atomic(&settings_path, &Value::Object(root))?;
     Ok(settings_path)
 }
 
@@ -213,11 +269,17 @@ pub fn configure_antigravity(
     let config_dir = user_home.join(".gemini/config");
     std::fs::create_dir_all(&config_dir)?;
 
-    // 1. hooks.json
+    let quoted_bin = shell_single_quote(apo_bin);
+    let quoted_cfg = shell_single_quote(&config_path.to_string_lossy());
+
+    // 1. hooks.json (update in place on reinstall, atomic write)
     let hooks_path = config_dir.join("hooks.json");
     let mut hooks_root = read_json_object_or_empty(&hooks_path)?;
     for event in ["SessionStart", "PreToolUse", "Stop"] {
-        let cmd = format!("{} hook antigravity {}", apo_bin, event);
+        let cmd = format!(
+            "{} hook antigravity {} --config {}",
+            quoted_bin, event, quoted_cfg
+        );
         let entry = json!({
             "command": cmd,
             "timeoutMs": 500
@@ -226,18 +288,19 @@ pub fn configure_antigravity(
             .entry(event.to_string())
             .or_insert_with(|| Value::Array(Vec::new()));
         if let Some(list) = arr.as_array_mut() {
-            let already = list.iter().any(|item| {
-                item.to_string().contains("hook antigravity")
-                    && item.to_string().contains(event)
-            });
-            if !already {
+            if let Some(existing) = list.iter_mut().find(|item| {
+                let s = item.to_string();
+                s.contains("hook antigravity") && s.contains(event)
+            }) {
+                *existing = entry;
+            } else {
                 list.push(entry);
             }
         }
     }
-    std::fs::write(&hooks_path, serde_json::to_string_pretty(&hooks_root)?)?;
+    write_json_atomic(&hooks_path, &Value::Object(hooks_root))?;
 
-    // 2. mcp_config.json
+    // 2. mcp_config.json (atomic write)
     let mcp_path = config_dir.join("mcp_config.json");
     let mut mcp_root = read_json_object_or_empty(&mcp_path)?;
     let servers = ensure_object_field(&mut mcp_root, "mcpServers");
@@ -248,7 +311,7 @@ pub fn configure_antigravity(
             "args": ["mcp", "--config", config_path.to_string_lossy()],
         }),
     );
-    std::fs::write(&mcp_path, serde_json::to_string_pretty(&mcp_root)?)?;
+    write_json_atomic(&mcp_path, &Value::Object(mcp_root))?;
 
     Ok((hooks_path, mcp_path))
 }
@@ -282,15 +345,16 @@ pub fn create_macos_notifier_app(user_home: &Path) -> Result<PathBuf> {
 "#;
     std::fs::write(&plist_path, info_plist)?;
 
+    // Item 25: Guard `shift 2` with `[ $# -ge 2 ] || break` so odd-length argv never loops/errors.
     let exe_path = macos_dir.join("apo-notifier");
     let script = r#"#!/bin/sh
 TITLE="APO"
 MSG=""
 while [ $# -gt 0 ]; do
     case "$1" in
-        --title) TITLE="$2"; shift 2 ;;
-        --message) MSG="$2"; shift 2 ;;
-        --url) shift 2 ;;
+        --title) [ $# -ge 2 ] || break; TITLE="$2"; shift 2 ;;
+        --message) [ $# -ge 2 ] || break; MSG="$2"; shift 2 ;;
+        --url) [ $# -ge 2 ] || break; shift 2 ;;
         *) shift ;;
     esac
 done
@@ -307,6 +371,7 @@ end run' -- "$TITLE" "$MSG"
         std::fs::set_permissions(&exe_path, perms)?;
     }
 
+    // Item 25: Fail installation cleanly if ad-hoc codesign returns non-zero.
     if cfg!(target_os = "macos") {
         let status = Command::new("codesign")
             .args(["-s", "-", "--force"])
@@ -314,7 +379,11 @@ end run' -- "$TITLE" "$MSG"
             .status()
             .context("invoke codesign for APO Notifier.app")?;
         if !status.success() {
-            tracing::warn!("codesign returned non-zero status: {}", status);
+            return Err(anyhow!(
+                "codesign failed for {} with status {}",
+                app_dir.display(),
+                status
+            ));
         }
     }
 
