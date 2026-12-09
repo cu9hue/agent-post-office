@@ -148,6 +148,19 @@ pub fn verify_audit_chain(
     checkpoint_path: Option<&Path>,
     trusted_public_hex: Option<&str>,
 ) -> Result<AuditVerifyReport> {
+    // Item 4: Snapshot checkpoint file into memory BEFORE querying `audit_events` so a concurrent
+    // background checkpoint writer can never cause a false-positive `missing audit seq`.
+    let checkpoint_snapshot: Option<Option<String>> = match checkpoint_path {
+        Some(path) => {
+            if path.exists() {
+                Some(Some(std::fs::read_to_string(path)?))
+            } else {
+                Some(None)
+            }
+        }
+        None => None,
+    };
+
     let mut stmt = conn.prepare(
         "SELECT seq, ts, trace_id, event_type, actor, details_json, prev_hash, event_hash
          FROM audit_events
@@ -217,93 +230,95 @@ pub fn verify_audit_chain(
     }
 
     let mut checkpoints_verified = 0usize;
-    if let Some(path) = checkpoint_path {
-        if !path.exists() {
-            if count > 0 {
-                errors.push(format!(
-                    "checkpoint sink missing at {} while audit log has {} events",
-                    path.display(),
-                    count
-                ));
-            }
-        } else {
-            let content = std::fs::read_to_string(path)?;
-            let mut non_empty_lines = 0usize;
-            for (idx, line) in content.lines().enumerate() {
-                let line = line.trim();
-                if line.is_empty() {
-                    continue;
-                }
-                non_empty_lines += 1;
-                match serde_json::from_str::<AuditCheckpoint>(line) {
-                    Ok(cp) => {
-                        let sig_ok = match trusted_public_hex {
-                            Some(pinned) => cp.verify_pinned(pinned),
-                            None => Err(anyhow::anyhow!(
-                                "no trusted hub public key pinned for checkpoint verification"
-                            )),
-                        };
-                        match sig_ok {
-                            Ok(true) => {}
-                            Ok(false) => {
-                                errors.push(format!(
-                                    "checkpoint line {} (seq {}) failed pinned Ed25519 signature verification",
-                                    idx + 1,
-                                    cp.seq
-                                ));
-                                continue;
-                            }
-                            Err(e) => {
-                                errors.push(format!(
-                                    "checkpoint line {} verification error: {}",
-                                    idx + 1,
-                                    e
-                                ));
-                                continue;
-                            }
-                        }
-                        match seq_to_row.get(&cp.seq) {
-                            Some((db_hash, db_ts)) if db_hash == &cp.event_hash && db_ts == &cp.ts => {
-                                checkpoints_verified += 1;
-                            }
-                            Some((db_hash, db_ts)) if db_hash != &cp.event_hash => {
-                                errors.push(format!(
-                                    "checkpoint line {} hash mismatch at seq {}: checkpoint {}, db {}",
-                                    idx + 1,
-                                    cp.seq,
-                                    cp.event_hash,
-                                    db_hash
-                                ));
-                            }
-                            Some((_, db_ts)) => {
-                                errors.push(format!(
-                                    "checkpoint line {} timestamp mismatch at seq {}: checkpoint {}, db {}",
-                                    idx + 1,
-                                    cp.seq,
-                                    cp.ts,
-                                    db_ts
-                                ));
-                            }
-                            None => {
-                                errors.push(format!(
-                                    "checkpoint line {} references missing audit seq {}",
-                                    idx + 1,
-                                    cp.seq
-                                ));
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        errors.push(format!("checkpoint line {} invalid JSON: {}", idx + 1, e));
-                    }
+    if let (Some(path), Some(maybe_content)) = (checkpoint_path, checkpoint_snapshot) {
+        match maybe_content {
+            None => {
+                if count > 0 {
+                    errors.push(format!(
+                        "checkpoint sink missing at {} while audit log has {} events",
+                        path.display(),
+                        count
+                    ));
                 }
             }
-            if count > 0 && non_empty_lines == 0 {
-                errors.push(format!(
-                    "checkpoint sink {} is empty/truncated while audit log has {} events",
-                    path.display(),
-                    count
-                ));
+            Some(content) => {
+                let mut non_empty_lines = 0usize;
+                for (idx, line) in content.lines().enumerate() {
+                    let line = line.trim();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    non_empty_lines += 1;
+                    match serde_json::from_str::<AuditCheckpoint>(line) {
+                        Ok(cp) => {
+                            let sig_ok = match trusted_public_hex {
+                                Some(pinned) => cp.verify_pinned(pinned),
+                                None => Err(anyhow::anyhow!(
+                                    "no trusted hub public key pinned for checkpoint verification"
+                                )),
+                            };
+                            match sig_ok {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    errors.push(format!(
+                                        "checkpoint line {} (seq {}) failed pinned Ed25519 signature verification",
+                                        idx + 1,
+                                        cp.seq
+                                    ));
+                                    continue;
+                                }
+                                Err(e) => {
+                                    errors.push(format!(
+                                        "checkpoint line {} verification error: {}",
+                                        idx + 1,
+                                        e
+                                    ));
+                                    continue;
+                                }
+                            }
+                            match seq_to_row.get(&cp.seq) {
+                                Some((db_hash, db_ts)) if db_hash == &cp.event_hash && db_ts == &cp.ts => {
+                                    checkpoints_verified += 1;
+                                }
+                                Some((db_hash, _)) if db_hash != &cp.event_hash => {
+                                    errors.push(format!(
+                                        "checkpoint line {} hash mismatch at seq {}: checkpoint {}, db {}",
+                                        idx + 1,
+                                        cp.seq,
+                                        cp.event_hash,
+                                        db_hash
+                                    ));
+                                }
+                                Some((_, db_ts)) => {
+                                    errors.push(format!(
+                                        "checkpoint line {} timestamp mismatch at seq {}: checkpoint {}, db {}",
+                                        idx + 1,
+                                        cp.seq,
+                                        cp.ts,
+                                        db_ts
+                                    ));
+                                }
+                                None => {
+                                    errors.push(format!(
+                                        "checkpoint line {} references missing audit seq {}",
+                                        idx + 1,
+                                        cp.seq
+                                    ));
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            errors.push(format!("checkpoint line {} invalid JSON: {}", idx + 1, e));
+                        }
+                    }
+                }
+                if count > 0 && non_empty_lines == 0 {
+                    errors.push(format!(
+                        "checkpoint sink {} is empty/truncated while audit log has {} events",
+                        path.display(),
+                        count
+                    ));
+                }
             }
         }
     }

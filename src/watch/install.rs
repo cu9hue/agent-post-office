@@ -41,13 +41,48 @@ fn validate_no_newlines(label: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// Atomically write JSON while preserving existing file mode (or defaulting to `0600` if new)
+/// and calling `sync_all()` before `rename` (Item 7).
 fn write_json_atomic(path: &Path, value: &Value) -> Result<()> {
+    use std::io::Write;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+
+    #[cfg(unix)]
+    let mode: u32 = {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|m| m.permissions().mode() & 0o777)
+            .unwrap_or(0o600)
+    };
+
     let tmp = path.with_extension(format!("json.tmp.{}", generate_id("cfg")));
     let body = serde_json::to_string_pretty(value)?;
-    std::fs::write(&tmp, body)?;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(mode);
+    }
+
+    let mut file = opts
+        .open(&tmp)
+        .with_context(|| format!("create temp JSON file {}", tmp.display()))?;
+    file.write_all(body.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&tmp)?.permissions();
+        perms.set_mode(mode);
+        std::fs::set_permissions(&tmp, perms)?;
+    }
+
     std::fs::rename(&tmp, path)
         .with_context(|| format!("atomically write {}", path.display()))?;
     Ok(())
@@ -199,8 +234,13 @@ WantedBy=default.target
     }
 }
 
-fn systemd_quote(s: &str) -> String {
-    let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
+/// Escape paths for systemd `ExecStart=` (escaping `\`, `"`, `%` specifiers, and `$` env expansion) (Item 16c).
+pub fn systemd_quote(s: &str) -> String {
+    let escaped = s
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%")
+        .replace('$', "$$");
     format!("\"{}\"", escaped)
 }
 

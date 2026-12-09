@@ -86,13 +86,20 @@ where
         return Err(anyhow!("control SSE failed with status {}", resp.status()));
     }
 
+    const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
     let mut body = resp.into_body();
     let mut raw_buf: Vec<u8> = Vec::new();
     while let Some(frame_res) = body.frame().await {
         let frame = frame_res?;
         if let Ok(data) = frame.into_data() {
             raw_buf.extend_from_slice(&data);
+            if raw_buf.len() > MAX_SSE_LINE_BYTES && !raw_buf.contains(&b'\n') {
+                return Err(anyhow!("SSE line exceeds 1 MiB limit"));
+            }
             while let Some(pos) = raw_buf.iter().position(|&b| b == b'\n') {
+                if pos > MAX_SSE_LINE_BYTES {
+                    return Err(anyhow!("SSE line exceeds 1 MiB limit"));
+                }
                 let mut line_bytes: Vec<u8> = raw_buf.drain(..=pos).collect();
                 if line_bytes.ends_with(b"\n") {
                     line_bytes.pop();

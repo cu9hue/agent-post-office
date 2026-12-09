@@ -199,6 +199,7 @@ impl WorkerScheduler {
             let sched_exit = scheduler.clone();
             let id_exit = id.clone();
             let handle_exit = handle.clone();
+            let retry_delay_ms = cfg.debounce_ms.max(500);
             let launched = try_wake_worker_with_hook(&cfg, move || {
                 let needs_rewake = {
                     let mut map = sched_exit.slots.lock().unwrap();
@@ -219,17 +220,39 @@ impl WorkerScheduler {
             match launched {
                 Ok(true) => Ok(()),
                 Ok(false) => {
-                    // External process held flock: mark not running and retry shortly if dirty
-                    let mut map = scheduler.slots.lock().unwrap();
-                    let slot = map.entry(id.clone()).or_default();
-                    slot.running = false;
-                    slot.dirty = true;
+                    // Item 5: External process held flock; clear flags, drop mutex, and spawn a delayed retry!
+                    {
+                        let mut map = scheduler.slots.lock().unwrap();
+                        let slot = map.entry(id.clone()).or_default();
+                        slot.running = false;
+                        slot.dirty = false;
+                    }
+                    let sched_retry = scheduler.clone();
+                    let id_retry = id.clone();
+                    handle.spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(retry_delay_ms)).await;
+                        sched_retry.schedule_wake(&id_retry);
+                    });
                     Ok(())
                 }
                 Err(e) => {
-                    let mut map = scheduler.slots.lock().unwrap();
-                    let slot = map.entry(id.clone()).or_default();
-                    slot.running = false;
+                    // Item 5: Also re-schedule if `slot.dirty` became true while spawn failed.
+                    let was_dirty = {
+                        let mut map = scheduler.slots.lock().unwrap();
+                        let slot = map.entry(id.clone()).or_default();
+                        slot.running = false;
+                        let dirty = slot.dirty;
+                        slot.dirty = false;
+                        dirty
+                    };
+                    if was_dirty {
+                        let sched_retry = scheduler.clone();
+                        let id_retry = id.clone();
+                        handle.spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(retry_delay_ms)).await;
+                            sched_retry.schedule_wake(&id_retry);
+                        });
+                    }
                     Err(e)
                 }
             }

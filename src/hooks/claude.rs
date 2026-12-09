@@ -32,7 +32,8 @@ pub fn handle_claude_hook(
 
     match event {
         "SessionStart" => {
-            if lazy_upsert(sock_path, "claude", session_id, cwd, 0).is_none() {
+            // Item 13: throttle_secs=1 allows stale cached credentials to refresh asynchronously.
+            if lazy_upsert(sock_path, "claude", session_id, cwd, 1).is_none() {
                 return json!({});
             }
             let Some((unread, _)) = query_check_and_latch(sock_path, "claude", session_id, false)
@@ -65,7 +66,7 @@ pub fn handle_claude_hook(
             }
 
             let Some((agent_id, session_secret)) =
-                lazy_upsert(sock_path, "claude", session_id, cwd, 0)
+                lazy_upsert(sock_path, "claude", session_id, cwd, 30)
             else {
                 return json!({});
             };

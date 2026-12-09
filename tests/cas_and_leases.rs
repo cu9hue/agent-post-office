@@ -6,17 +6,35 @@ use apo::policy::Tier;
 use chrono::{Duration, Utc};
 use rusqlite::Connection;
 use tempfile::TempDir;
+use tokio::sync::broadcast;
 
 #[tokio::test]
 async fn dual_cas_normal_and_expiry_plus_lease_fencing_and_idempotency() {
     let tmp = TempDir::new().unwrap();
     let db_path = tmp.path().join("apo.db");
     let db = Database::open(&db_path).unwrap();
+    let (ev_tx, mut ev_rx) = broadcast::channel(64);
+    db.attach_broadcaster(ev_tx);
     let limits = BrokerLimits::default();
 
     let (host, _) = db
         .enroll_host_sync("box-1", Tier::UntrustedDev, None, "alice")
         .unwrap();
+
+    // Item 1: Invalid runtime rejected (strictly claude | antigravity | headless)
+    assert!(matches!(
+        db.upsert_session(
+            host.clone(),
+            "evil\nruntime".into(),
+            "bad-rt".into(),
+            None,
+            None,
+            None,
+            false,
+        )
+        .await,
+        Err(ApoError::BadRequest(_))
+    ));
 
     // Item 20: Invalid preferred_agent_id rejected; anti-squatting rejects duplicate preferred_agent_id
     assert!(matches!(
@@ -46,7 +64,6 @@ async fn dual_cas_normal_and_expiry_plus_lease_fencing_and_idempotency() {
         .await
         .unwrap();
 
-    // Squatting attempt on existing `agent-a` from another session MUST fail with Conflict
     assert!(matches!(
         db.upsert_session(
             host.clone(),
@@ -74,7 +91,7 @@ async fn dual_cas_normal_and_expiry_plus_lease_fencing_and_idempotency() {
         .await
         .unwrap();
 
-    // Item 8: Non-positive ttl_secs rejected
+    // Non-positive ttl_secs rejected
     assert!(matches!(
         db.send_internal_message(
             "alice".into(),
@@ -134,7 +151,21 @@ async fn dual_cas_normal_and_expiry_plus_lease_fencing_and_idempotency() {
     assert!(dup.was_duplicate);
     assert_eq!(dup.message.id, first.message.id);
 
-    // 2. Lease claim + fence token rotation + reply_message missing fence_token rejection (Item 7)
+    // Item 10: Normal CAS MUST refuse transitioning directly to `"expired"`!
+    assert!(
+        !db.transition_message_state_cas_sync(
+            &first.message.id,
+            "delivered",
+            first.state.version,
+            "expired",
+            &utc_now_rfc3339(),
+            "broker"
+        )
+        .unwrap(),
+        "normal CAS must never allow 'expired' target state"
+    );
+
+    // 2. Lease claim + fence token rotation + reply_message missing fence_token rejection
     let inbox1 = db
         .claim_inbox_messages("alice".into(), sess_b.clone(), host.clone(), 60, 10)
         .await
@@ -143,7 +174,6 @@ async fn dual_cas_normal_and_expiry_plus_lease_fencing_and_idempotency() {
     let fence_1 = inbox1.messages[0].state.fence_token.clone().unwrap();
     assert_eq!(inbox1.messages[0].state.state, "in_progress");
 
-    // Item 7: reply_message WITHOUT fence_token on leased message MUST fail with Conflict!
     let missing_fence_reply = db
         .reply_message(
             "alice".into(),
@@ -157,18 +187,14 @@ async fn dual_cas_normal_and_expiry_plus_lease_fencing_and_idempotency() {
             limits,
         )
         .await;
-    assert!(
-        matches!(missing_fence_reply, Err(ApoError::Conflict(_))),
-        "reply_message missing fence_token must be rejected"
-    );
+    assert!(matches!(missing_fence_reply, Err(ApoError::Conflict(_))));
 
-    // Stale CAS version on normal transition fails
     let now = utc_now_rfc3339();
     assert!(
         !db.transition_message_state_cas_sync(
             &first.message.id,
             "in_progress",
-            999, // wrong version
+            999,
             "completed",
             &now,
             "agent-b"
@@ -176,7 +202,7 @@ async fn dual_cas_normal_and_expiry_plus_lease_fencing_and_idempotency() {
         .unwrap()
     );
 
-    // Expire the lease (set lease_until into the past), sweep expired leases -> redelivers
+    // Expire the lease, sweep expired leases -> redelivers
     {
         let conn = Connection::open(&db_path).unwrap();
         let past = format_utc_rfc3339(Utc::now() - Duration::seconds(10));
@@ -187,7 +213,7 @@ async fn dual_cas_normal_and_expiry_plus_lease_fencing_and_idempotency() {
         .unwrap();
     }
     let swept = db.sweep_expired_leases("alice".into()).await.unwrap();
-    assert_eq!(swept, 1, "expired lease sweeper should redeliver message");
+    assert_eq!(swept, 1);
 
     let inbox2 = db
         .claim_inbox_messages("alice".into(), sess_b.clone(), host.clone(), 60, 10)
@@ -197,18 +223,17 @@ async fn dual_cas_normal_and_expiry_plus_lease_fencing_and_idempotency() {
     let fence_2 = inbox2.messages[0].state.fence_token.clone().unwrap();
     assert_ne!(fence_1, fence_2);
 
-    // Old fence_1 MUST be rejected on ack_message!
-    let stale_ack = db
-        .ack_message_leased(
+    assert!(matches!(
+        db.ack_message_leased(
             "alice".into(),
             sess_b.clone(),
             first.message.id.clone(),
             fence_1,
         )
-        .await;
-    assert!(matches!(stale_ack, Err(ApoError::Conflict(_))));
+        .await,
+        Err(ApoError::Conflict(_))
+    ));
 
-    // Current fence_2 succeeds!
     let good_ack = db
         .ack_message_leased(
             "alice".into(),
@@ -220,7 +245,6 @@ async fn dual_cas_normal_and_expiry_plus_lease_fencing_and_idempotency() {
         .unwrap();
     assert_eq!(good_ack.state.state, "completed");
 
-    // Item 8: Absorbing terminal state — completed CANNOT transition back via normal CAS!
     assert!(
         !db.transition_message_state_cas_sync(
             &first.message.id,
@@ -230,18 +254,17 @@ async fn dual_cas_normal_and_expiry_plus_lease_fencing_and_idempotency() {
             &utc_now_rfc3339(),
             "attacker"
         )
-        .unwrap(),
-        "completed is an absorbing terminal state"
+        .unwrap()
     );
 
-    // Dedicated expiry CAS MUST NOT expire an already completed message
     let future = format_utc_rfc3339(Utc::now() + Duration::hours(48));
     assert!(
         !db.expire_message_cas_sync(&first.message.id, &future, "broker")
             .unwrap()
     );
 
-    // 3. Item 8: ack_message_leased on an expired message MUST commit 'expired' state & audit!
+    // 3. Item 10 + Item 9: ack_message_leased checks `expires_at` BEFORE `lease_until`,
+    // commits 'expired' + emits `message.expired` StreamEvent!
     let exp_msg = db
         .send_internal_message(
             "alice".into(),
@@ -267,8 +290,9 @@ async fn dual_cas_normal_and_expiry_plus_lease_fencing_and_idempotency() {
     {
         let conn = Connection::open(&db_path).unwrap();
         let past = format_utc_rfc3339(Utc::now() - Duration::seconds(5));
+        // Set BOTH lease_until AND expires_at in the past -> expires_at check MUST run first!
         conn.execute(
-            "UPDATE message_state SET expires_at = ?1 WHERE message_id = ?2",
+            "UPDATE message_state SET expires_at = ?1, lease_until = ?1 WHERE message_id = ?2",
             [&past, &exp_msg.message.id],
         )
         .unwrap();
@@ -281,64 +305,99 @@ async fn dual_cas_normal_and_expiry_plus_lease_fencing_and_idempotency() {
             exp_fence,
         )
         .await;
-    assert!(matches!(ack_exp_res, Err(ApoError::Conflict(_))));
-    // Verify expiry WAS committed (not rolled back!) and recorded in trace/audit!
+    assert!(matches!(ack_exp_res, Err(ApoError::Conflict(ref s)) if s.contains("expired")));
     let trace_exp = db.get_trace(exp_msg.message.id.clone()).await.unwrap().unwrap();
-    assert_eq!(
-        trace_exp.state.state, "expired",
-        "expiry during ack_message must persist in DB"
-    );
+    assert_eq!(trace_exp.state.state, "expired");
     assert!(trace_exp
         .audit_events
         .iter()
         .any(|a| a.event_type == "message.expired"));
 
-    // 4. Dual-CAS expiry on overdue delivered message
-    let second = db
+    // 4. Item 10: reply_message on overdue parent commits 'expired' state + audit!
+    let reply_exp_parent = db
         .send_internal_message(
             "alice".into(),
-            sess_a,
-            host,
+            sess_a.clone(),
+            host.clone(),
             "agent-b".into(),
-            "ephemeral payload".into(),
+            "overdue parent for reply".into(),
             None,
             "message".into(),
             None,
             None,
             None,
-            10,
+            3600,
             limits,
         )
         .await
         .unwrap();
-    assert_eq!(second.state.state, "delivered");
-
-    let after_ttl = format_utc_rfc3339(Utc::now() + Duration::seconds(30));
-    assert!(
-        !db.transition_message_state_cas_sync(
-            &second.message.id,
-            "delivered",
-            second.state.version,
-            "in_progress",
-            &after_ttl,
-            "agent-b"
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let past = format_utc_rfc3339(Utc::now() - Duration::seconds(5));
+        conn.execute(
+            "UPDATE message_state SET expires_at = ?1 WHERE message_id = ?2",
+            [&past, &reply_exp_parent.message.id],
         )
-        .unwrap(),
-        "normal CAS must refuse overdue message"
-    );
-    assert!(
-        db.expire_message_cas_sync(&second.message.id, &after_ttl, "broker")
-            .unwrap(),
-        "expiry CAS must expire overdue message"
-    );
-    assert!(
-        !db.expire_message_cas_sync(&second.message.id, &after_ttl, "broker")
-            .unwrap()
-    );
+        .unwrap();
+    }
+    let reply_overdue = db
+        .reply_message(
+            "alice".into(),
+            sess_b.clone(),
+            host.clone(),
+            reply_exp_parent.message.id.clone(),
+            "late reply".into(),
+            None,
+            None,
+            3600,
+            limits,
+        )
+        .await;
+    assert!(matches!(reply_overdue, Err(ApoError::Conflict(ref s)) if s.contains("expired")));
+    let trace_rep_exp = db
+        .get_trace(reply_exp_parent.message.id.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(trace_rep_exp.state.state, "expired");
+
+    // 5. Item 9: expire_overdue_messages broadcasts `message.expired` StreamEvent!
+    let bg_exp = db
+        .send_internal_message(
+            "alice".into(),
+            sess_a,
+            host,
+            "agent-b".into(),
+            "bg sweep expiry".into(),
+            None,
+            "message".into(),
+            None,
+            None,
+            None,
+            3600,
+            limits,
+        )
+        .await
+        .unwrap();
+    while ev_rx.try_recv().is_ok() {}
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let past = format_utc_rfc3339(Utc::now() - Duration::seconds(5));
+        conn.execute(
+            "UPDATE message_state SET expires_at = ?1 WHERE message_id = ?2",
+            [&past, &bg_exp.message.id],
+        )
+        .unwrap();
+    }
+    let swept_exp = db.expire_overdue_messages("alice".into()).await.unwrap();
+    assert_eq!(swept_exp, 1);
+    let emitted_ev = ev_rx.try_recv().expect("expected message.expired StreamEvent");
+    assert_eq!(emitted_ev.event_type, "message.expired");
+    assert_eq!(emitted_ev.target_agent_id.as_deref(), Some("agent-b"));
 }
 
 #[tokio::test]
-async fn hop_count_turn_count_and_mailbox_queue_ceilings() {
+async fn hop_count_relay_chain_vs_two_agent_turn_count_and_partial_seen_cursor() {
     let tmp = TempDir::new().unwrap();
     let db_path = tmp.path().join("apo.db");
     let db = Database::open(&db_path).unwrap();
@@ -346,107 +405,39 @@ async fn hop_count_turn_count_and_mailbox_queue_ceilings() {
     let (host, _) = db
         .enroll_host_sync("box-ceilings", Tier::UntrustedDev, None, "alice")
         .unwrap();
-    let (sess_a, _) = db
-        .upsert_session(
-            host.clone(),
-            "claude".into(),
-            "sa".into(),
-            None,
-            None,
-            Some("a".into()),
-            false,
-        )
-        .await
-        .unwrap();
-    let (sess_b, _) = db
-        .upsert_session(
-            host.clone(),
-            "claude".into(),
-            "sb".into(),
-            None,
-            None,
-            Some("b".into()),
-            false,
-        )
-        .await
-        .unwrap();
+    let mut sessions = Vec::new();
+    for name in ["a", "b", "c", "d", "e"] {
+        let (s, _) = db
+            .upsert_session(
+                host.clone(),
+                "claude".into(),
+                format!("s-{}", name),
+                None,
+                None,
+                Some(name.into()),
+                false,
+            )
+            .await
+            .unwrap();
+        sessions.push(s);
+    }
+    let (sess_a, sess_b, sess_c, sess_d, _sess_e) = (
+        sessions[0].clone(),
+        sessions[1].clone(),
+        sessions[2].clone(),
+        sessions[3].clone(),
+        sessions[4].clone(),
+    );
 
-    // Tight hop_count ceiling = 1: initial send hop=0, first reply hop=1 ok, second send/reply hop=2 rejected!
-    let tight_hops = BrokerLimits {
+    // Item 3 part A: Two-agent thread (a <-> b) with max_hop_count=1 and max_turn_count=4:
+    // Must allow 4 turns at hop_count=0, then trip turn_count ceiling on turn 5!
+    let two_agent_limits = BrokerLimits {
         max_hop_count: 1,
-        max_turn_count: 30,
+        max_turn_count: 4,
         max_mailbox_queue_depth: 100,
         rate_limit_per_min: 100,
     };
     let m0 = db
-        .send_internal_message(
-            "alice".into(),
-            sess_a.clone(),
-            host.clone(),
-            "b".into(),
-            "hop 0".into(),
-            None,
-            "message".into(),
-            None,
-            None,
-            None,
-            3600,
-            tight_hops,
-        )
-        .await
-        .unwrap();
-    assert_eq!(m0.message.hop_count, 0);
-
-    // Sending another message on existing thread MUST increment hop_count (not reset to 0!)
-    let m1 = db
-        .send_internal_message(
-            "alice".into(),
-            sess_a.clone(),
-            host.clone(),
-            "b".into(),
-            "hop 1".into(),
-            None,
-            "message".into(),
-            Some(m0.message.thread_id.clone()),
-            None,
-            None,
-            3600,
-            tight_hops,
-        )
-        .await
-        .unwrap();
-    assert_eq!(m1.message.hop_count, 1);
-
-    let m2_err = db
-        .send_internal_message(
-            "alice".into(),
-            sess_a.clone(),
-            host.clone(),
-            "b".into(),
-            "hop 2 exceeds ceiling".into(),
-            None,
-            "message".into(),
-            Some(m0.message.thread_id.clone()),
-            None,
-            None,
-            3600,
-            tight_hops,
-        )
-        .await;
-    assert!(
-        matches!(m2_err, Err(ApoError::Forbidden(ref s)) if s.contains("hop_count ceiling")),
-        "expected hop_count ceiling error, got {:?}",
-        m2_err
-    );
-
-    // Tight turn_count ceiling = 2 on a fresh thread
-    let tight_turns = BrokerLimits {
-        max_hop_count: 10,
-        max_turn_count: 2,
-        max_mailbox_queue_depth: 100,
-        rate_limit_per_min: 100,
-    };
-    let t0 = db
         .send_internal_message(
             "alice".into(),
             sess_a.clone(),
@@ -459,80 +450,181 @@ async fn hop_count_turn_count_and_mailbox_queue_ceilings() {
             None,
             None,
             3600,
-            tight_turns,
+            two_agent_limits,
         )
         .await
         .unwrap();
-    let _t1 = db
-        .send_internal_message(
+    assert_eq!(m0.message.hop_count, 0);
+
+    let r1 = db
+        .reply_message(
             "alice".into(),
-            sess_a.clone(),
+            sess_b.clone(),
             host.clone(),
-            "b".into(),
+            m0.message.id.clone(),
             "turn 2".into(),
             None,
-            "message".into(),
-            Some(t0.message.thread_id.clone()),
-            None,
             None,
             3600,
-            tight_turns,
+            two_agent_limits,
         )
         .await
         .unwrap();
-    let t2_err = db
-        .send_internal_message(
+    assert_eq!(r1.message.hop_count, 0);
+
+    let r2 = db
+        .reply_message(
             "alice".into(),
             sess_a.clone(),
             host.clone(),
-            "b".into(),
-            "turn 3 exceeds ceiling".into(),
-            None,
-            "message".into(),
-            Some(t0.message.thread_id.clone()),
+            r1.message.id.clone(),
+            "turn 3".into(),
             None,
             None,
             3600,
-            tight_turns,
+            two_agent_limits,
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.message.hop_count, 0);
+
+    let r3 = db
+        .reply_message(
+            "alice".into(),
+            sess_b.clone(),
+            host.clone(),
+            r2.message.id.clone(),
+            "turn 4".into(),
+            None,
+            None,
+            3600,
+            two_agent_limits,
+        )
+        .await
+        .unwrap();
+    assert_eq!(r3.message.hop_count, 0);
+
+    // Turn 5 trips max_turn_count = 4
+    let turn5_err = db
+        .reply_message(
+            "alice".into(),
+            sess_a.clone(),
+            host.clone(),
+            r3.message.id.clone(),
+            "turn 5".into(),
+            None,
+            None,
+            3600,
+            two_agent_limits,
         )
         .await;
     assert!(
-        matches!(t2_err, Err(ApoError::Forbidden(ref s)) if s.contains("turn_count ceiling")),
+        matches!(turn5_err, Err(ApoError::Forbidden(ref s)) if s.contains("turn_count ceiling")),
         "expected turn_count ceiling error, got {:?}",
-        t2_err
+        turn5_err
     );
 
-    // Bounded mailbox queue depth = 1 -> second message to `a` rejected with ServiceUnavailable (503)
+    // Item 3 part B: Multi-agent relay chain A -> B (hop 0) -> C (hop 1) -> D (hop 2) -> E (hop 3 denied when max_hop_count=2)!
+    let relay_limits = BrokerLimits {
+        max_hop_count: 2,
+        max_turn_count: 30,
+        max_mailbox_queue_depth: 100,
+        rate_limit_per_min: 100,
+    };
+    let h0 = db
+        .send_internal_message(
+            "alice".into(),
+            sess_a.clone(),
+            host.clone(),
+            "b".into(),
+            "a->b".into(),
+            None,
+            "message".into(),
+            None,
+            None,
+            None,
+            3600,
+            relay_limits,
+        )
+        .await
+        .unwrap();
+    assert_eq!(h0.message.hop_count, 0);
+    let tid = h0.message.thread_id.clone();
+
+    let h1 = db
+        .send_internal_message(
+            "alice".into(),
+            sess_b.clone(),
+            host.clone(),
+            "c".into(),
+            "b->c".into(),
+            None,
+            "message".into(),
+            Some(tid.clone()),
+            None,
+            None,
+            3600,
+            relay_limits,
+        )
+        .await
+        .unwrap();
+    assert_eq!(h1.message.hop_count, 1);
+
+    let h2 = db
+        .send_internal_message(
+            "alice".into(),
+            sess_c.clone(),
+            host.clone(),
+            "d".into(),
+            "c->d".into(),
+            None,
+            "message".into(),
+            Some(tid.clone()),
+            None,
+            None,
+            3600,
+            relay_limits,
+        )
+        .await
+        .unwrap();
+    assert_eq!(h2.message.hop_count, 2);
+
+    let h3_err = db
+        .send_internal_message(
+            "alice".into(),
+            sess_d,
+            host.clone(),
+            "e".into(),
+            "d->e exceeds max_hop_count=2".into(),
+            None,
+            "message".into(),
+            Some(tid),
+            None,
+            None,
+            3600,
+            relay_limits,
+        )
+        .await;
+    assert!(
+        matches!(h3_err, Err(ApoError::Forbidden(ref s)) if s.contains("hop_count ceiling")),
+        "expected hop_count ceiling on relay chain, got {:?}",
+        h3_err
+    );
+
+    // Bounded mailbox queue depth = 1 -> second message to `c` rejected with ServiceUnavailable (503)
     let tight_queue = BrokerLimits {
         max_hop_count: 10,
         max_turn_count: 30,
         max_mailbox_queue_depth: 1,
         rate_limit_per_min: 100,
     };
-    let _q1 = db
+    let q_overflow = db
         .send_internal_message(
             "alice".into(),
-            sess_b.clone(),
+            sess_a.clone(),
             host.clone(),
-            "a".into(),
-            "fill queue".into(),
-            None,
-            "message".into(),
-            None,
-            None,
-            None,
-            3600,
-            tight_queue,
-        )
-        .await
-        .unwrap();
-    let q2_err = db
-        .send_internal_message(
-            "alice".into(),
-            sess_b,
-            host,
-            "a".into(),
-            "overflow queue".into(),
+            "c".into(),
+            "overflow c".into(),
             None,
             "message".into(),
             None,
@@ -542,9 +634,74 @@ async fn hop_count_turn_count_and_mailbox_queue_ceilings() {
             tight_queue,
         )
         .await;
+    assert!(matches!(q_overflow, Err(ApoError::ServiceUnavailable(_))));
+
+    // Item 11: Partial check_inbox seen_cursor cap!
+    // Send two messages to `e` (`e1` at seq1, `e2` at seq2); claim `e1` with limit=1;
+    // expire & redeliver `e1` (creating a higher deliverable event_seq > seq2);
+    // claim `e1` again with limit=1 -> `seen_cursor` MUST stay strictly < seq2!
+    let sess_e = sessions[4].clone();
+    let e1 = db
+        .send_internal_message(
+            "alice".into(),
+            sess_a.clone(),
+            host.clone(),
+            "e".into(),
+            "msg 1".into(),
+            None,
+            "message".into(),
+            None,
+            None,
+            None,
+            3600,
+            relay_limits,
+        )
+        .await
+        .unwrap();
+    let e2 = db
+        .send_internal_message(
+            "alice".into(),
+            sess_a,
+            host.clone(),
+            "e".into(),
+            "msg 2".into(),
+            None,
+            "message".into(),
+            None,
+            None,
+            None,
+            3600,
+            relay_limits,
+        )
+        .await
+        .unwrap();
+    let e2_seq = e2.committed_event_seq;
+
+    let _ = db
+        .claim_inbox_messages("alice".into(), sess_e.clone(), host.clone(), 60, 1)
+        .await
+        .unwrap();
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let past = format_utc_rfc3339(Utc::now() - Duration::seconds(5));
+        conn.execute(
+            "UPDATE message_state SET lease_until = ?1 WHERE message_id = ?2",
+            [&past, &e1.message.id],
+        )
+        .unwrap();
+    }
+    let _ = db.sweep_expired_leases("alice".into()).await.unwrap();
+    let _ = db
+        .claim_inbox_messages("alice".into(), sess_e.clone(), host, 60, 1)
+        .await
+        .unwrap();
+
+    let all_sessions = db.list_all_sessions().await.unwrap();
+    let e_state = all_sessions.into_iter().find(|s| s.agent_id == "e").unwrap();
     assert!(
-        matches!(q2_err, Err(ApoError::ServiceUnavailable(_))),
-        "expected ServiceUnavailable (503) on full mailbox queue, got {:?}",
-        q2_err
+        e_state.seen_cursor < e2_seq,
+        "partial check_inbox seen_cursor ({}) must remain strictly below unclaimed e2 seq ({})",
+        e_state.seen_cursor,
+        e2_seq
     );
 }

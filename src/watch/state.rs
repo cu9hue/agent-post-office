@@ -1,4 +1,6 @@
-use crate::crypto::{set_dir_mode_0700, set_file_mode_0600, utc_now_rfc3339};
+use crate::crypto::{
+    chmod_sqlite_sidecars_0600, set_dir_mode_0700, set_file_mode_0600, utc_now_rfc3339,
+};
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -101,6 +103,7 @@ impl WatchState {
         );
 
         let _ = set_file_mode_0600(path);
+        chmod_sqlite_sidecars_0600(path);
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })

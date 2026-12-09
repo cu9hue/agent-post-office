@@ -315,12 +315,14 @@ async fn handle_tool_call(
         }
 
         "send_message" => {
-            if !state.rate_limiter.allow(&session.agent_id) {
+            if !state.host_rate_limiter.allow(&authed_host.host_id)
+                || !state.rate_limiter.allow(&session.agent_id)
+            {
                 return JsonRpcResponse::from_apo_error(
                     id,
                     ApoError::TooManyRequests(format!(
-                        "rate limit exceeded for agent {}",
-                        session.agent_id
+                        "rate limit exceeded for agent {} on host {}",
+                        session.agent_id, authed_host.host_id
                     )),
                 );
             }
@@ -517,12 +519,14 @@ async fn handle_tool_call(
         }
 
         "reply_message" => {
-            if !state.rate_limiter.allow(&session.agent_id) {
+            if !state.host_rate_limiter.allow(&authed_host.host_id)
+                || !state.rate_limiter.allow(&session.agent_id)
+            {
                 return JsonRpcResponse::from_apo_error(
                     id,
                     ApoError::TooManyRequests(format!(
-                        "rate limit exceeded for agent {}",
-                        session.agent_id
+                        "rate limit exceeded for agent {} on host {}",
+                        session.agent_id, authed_host.host_id
                     )),
                 );
             }

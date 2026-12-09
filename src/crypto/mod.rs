@@ -280,6 +280,18 @@ pub fn set_dir_mode_0700(_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Enforce `0600` on SQLite `-wal` and `-shm` sidecar files if present (Item 14).
+pub fn chmod_sqlite_sidecars_0600(db_path: &Path) {
+    for suffix in ["-wal", "-shm"] {
+        let mut os = db_path.as_os_str().to_os_string();
+        os.push(suffix);
+        let sidecar = std::path::PathBuf::from(os);
+        if sidecar.exists() {
+            let _ = set_file_mode_0600(&sidecar);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

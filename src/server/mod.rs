@@ -28,7 +28,7 @@ use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::broadcast;
 use tower::Service;
 
-/// Per-agent token-bucket rate limiter (Item 9).
+/// Token-bucket rate limiter with automatic idle-bucket eviction when map exceeds 1024 entries (Item 6).
 pub struct AgentRateLimiter {
     capacity: f64,
     refill_per_sec: f64,
@@ -45,12 +45,18 @@ impl AgentRateLimiter {
         }
     }
 
-    pub fn allow(&self, agent_id: &str) -> bool {
+    pub fn allow(&self, key: &str) -> bool {
         let mut map = self.buckets.lock().unwrap();
         let now = Instant::now();
-        let (tokens, last) = map
-            .entry(agent_id.to_string())
-            .or_insert((self.capacity, now));
+        if map.len() > 1024 {
+            let cap = self.capacity;
+            let rate = self.refill_per_sec;
+            map.retain(|_, (tokens, last)| {
+                let refilled = (*tokens + now.duration_since(*last).as_secs_f64() * rate).min(cap);
+                refilled < cap
+            });
+        }
+        let (tokens, last) = map.entry(key.to_string()).or_insert((self.capacity, now));
         let elapsed = now.duration_since(*last).as_secs_f64();
         *tokens = (*tokens + elapsed * self.refill_per_sec).min(self.capacity);
         *last = now;
@@ -61,6 +67,10 @@ impl AgentRateLimiter {
             false
         }
     }
+
+    pub fn bucket_count(&self) -> usize {
+        self.buckets.lock().unwrap().len()
+    }
 }
 
 pub struct AppState {
@@ -69,6 +79,7 @@ pub struct AppState {
     pub keypair: KeyPair,
     pub events_tx: broadcast::Sender<StreamEvent>,
     pub rate_limiter: AgentRateLimiter,
+    pub host_rate_limiter: AgentRateLimiter,
 }
 
 #[derive(Clone)]
@@ -83,12 +94,14 @@ impl AppState {
         // Item 6: Attach broadcaster to single-writer DB so StreamEvents emit in exact commit order!
         db.attach_broadcaster(events_tx.clone());
         let rate_limiter = AgentRateLimiter::new(config.rate_limit_per_min);
+        let host_rate_limiter = AgentRateLimiter::new(config.rate_limit_per_min.saturating_mul(2));
         Arc::new(Self {
             config,
             db,
             keypair,
             events_tx,
             rate_limiter,
+            host_rate_limiter,
         })
     }
 }
@@ -282,6 +295,13 @@ async fn post_host_session_upsert(
     Json(body): Json<UpsertSessionRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     let host = require_host_auth(&plane.app, &headers).await?;
+    // Item 6: Enforce per-host rate limiting on session upserts.
+    if !plane.app.host_rate_limiter.allow(&host.host_id) {
+        return Err(ApiError(ApoError::TooManyRequests(format!(
+            "host rate limit exceeded for {}",
+            host.host_id
+        ))));
+    }
     let tier = host.tier.clone();
     let (sess, raw_secret) = plane
         .app
@@ -311,15 +331,26 @@ struct SseQuery {
     last_event_id: Option<i64>,
 }
 
-fn parse_last_event_id(headers: &HeaderMap, query: &SseQuery) -> Option<i64> {
-    if let Some(val) = headers
+fn parse_last_event_id(headers: &HeaderMap, query: &SseQuery) -> Result<Option<i64>, ApiError> {
+    let parsed = if let Some(val) = headers
         .get("last-event-id")
         .and_then(|h| h.to_str().ok())
         .and_then(|s| s.trim().parse::<i64>().ok())
     {
-        return Some(val);
+        Some(val)
+    } else {
+        query.last_event_id
+    };
+
+    // Item 8: Reject negative Last-Event-ID cursors explicitly.
+    if let Some(id) = parsed {
+        if id < 0 {
+            return Err(ApiError(ApoError::BadRequest(
+                "Last-Event-ID must be non-negative".to_string(),
+            )));
+        }
     }
-    query.last_event_id
+    Ok(parsed)
 }
 
 async fn get_host_events(
@@ -328,7 +359,7 @@ async fn get_host_events(
     Query(query): Query<SseQuery>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
     let host = require_host_auth(&plane.app, &headers).await?;
-    let last_event_id = parse_last_event_id(&headers, &query);
+    let last_event_id = parse_last_event_id(&headers, &query)?;
 
     // Subscribe BEFORE snapshot query so zero live events are dropped across the boundary.
     let rx = plane.app.events_tx.subscribe();
@@ -375,7 +406,7 @@ async fn get_control_events(
     Query(query): Query<SseQuery>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
     require_control_auth(&plane, &headers).await?;
-    let last_event_id = parse_last_event_id(&headers, &query);
+    let last_event_id = parse_last_event_id(&headers, &query)?;
     let rx = plane.app.events_tx.subscribe();
     let snapshot = plane
         .app
@@ -766,7 +797,7 @@ pub async fn start_server(
             tokio::select! {
                 _ = shutdown_rx_bg.changed() => break,
                 _ = interval.tick() => {
-                    let _ = bg_state.db.expire_overdue_messages().await;
+                    let _ = bg_state.db.expire_overdue_messages(bg_state.config.owner.clone()).await;
                     let _ = bg_state.db.sweep_expired_leases(bg_state.config.owner.clone()).await;
                     let db = bg_state.db.clone();
                     let key = bg_state.keypair.clone();

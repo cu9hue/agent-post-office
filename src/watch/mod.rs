@@ -17,8 +17,9 @@ use futures_util::StreamExt;
 use rand::Rng;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -27,6 +28,8 @@ use tokio::sync::watch;
 const MAX_WATCH_SOCK_REQUEST_BYTES: u64 = 64 * 1024;
 const WATCH_SOCK_READ_TIMEOUT: Duration = Duration::from_millis(100);
 const MIN_HEALTHY_SSE_DURATION: Duration = Duration::from_secs(10);
+const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
+const MAX_SSE_DATA_BYTES: usize = 2 * 1024 * 1024;
 
 struct WatchContext {
     config: HostConfig,
@@ -36,12 +39,25 @@ struct WatchContext {
     workers: WorkerScheduler,
     seq_tx: watch::Sender<i64>,
     seq_rx: watch::Receiver<i64>,
+    in_flight_upserts: Mutex<HashSet<(String, String)>>,
+}
+
+struct InFlightGuard {
+    ctx: Arc<WatchContext>,
+    key: (String, String),
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.ctx.in_flight_upserts.lock() {
+            set.remove(&self.key);
+        }
+    }
 }
 
 pub struct RunningWatch {
     pub sock_path: PathBuf,
     pub state: WatchState,
-    _daemon_lock: FlockGuard,
     shutdown_tx: Option<watch::Sender<bool>>,
 }
 
@@ -80,6 +96,7 @@ pub async fn start_watch(config: HostConfig) -> Result<RunningWatch> {
         workers,
         seq_tx,
         seq_rx,
+        in_flight_upserts: Mutex::new(HashSet::new()),
     });
 
     let sock_path = config.watch_socket_path();
@@ -102,10 +119,13 @@ pub async fn start_watch(config: HostConfig) -> Result<RunningWatch> {
     let (shutdown_tx, mut shutdown_rx_sock) = watch::channel(false);
     let mut shutdown_rx_sse = shutdown_tx.subscribe();
 
-    // Task 1: 1-line NDJSON watch.sock RPC server (bounded 64 KiB read + 100ms timeout)
+    // Task 1: 1-line NDJSON watch.sock RPC server (bounded 64 KiB read + 100ms timeout).
+    // Item 12: Move `daemon_lock` into the accept-loop task so `watch.sock` is ALWAYS unlinked
+    // BEFORE `watch.lock` is released on shutdown!
     let ctx_sock = ctx.clone();
     let sock_cleanup = sock_path.clone();
     tokio::spawn(async move {
+        let _lock = daemon_lock;
         loop {
             tokio::select! {
                 _ = shutdown_rx_sock.changed() => break,
@@ -119,17 +139,23 @@ pub async fn start_watch(config: HostConfig) -> Result<RunningWatch> {
             }
         }
         let _ = std::fs::remove_file(&sock_cleanup);
+        drop(_lock);
     });
 
     // Task 2: Authenticated /v1/host/events SSE consumer with Last-Event-ID, resync, and backoff+jitter
     let ctx_sse = ctx.clone();
     tokio::spawn(async move {
         let mut backoff = Duration::from_millis(250);
+        let mut skip_next_reconcile = false;
         loop {
             if *shutdown_rx_sse.borrow() {
                 break;
             }
-            let _ = reconcile_inbox_summary(&ctx_sse).await;
+            // Item 12: Avoid double-reconciling immediately after `resync_required` already reconciled!
+            if !skip_next_reconcile {
+                let _ = reconcile_inbox_summary(&ctx_sse).await;
+            }
+            skip_next_reconcile = false;
 
             let started = Instant::now();
             let sse_future = run_host_sse_once(&ctx_sse);
@@ -137,18 +163,23 @@ pub async fn start_watch(config: HostConfig) -> Result<RunningWatch> {
                 _ = shutdown_rx_sse.changed() => break,
                 res = sse_future => {
                     let healthy = match res {
-                        Ok(yielded_event) => yielded_event || started.elapsed() >= MIN_HEALTHY_SSE_DURATION,
+                        Ok(outcome) => {
+                            if outcome.just_reconciled {
+                                skip_next_reconcile = true;
+                            }
+                            outcome.yielded_real_event
+                                || started.elapsed() >= MIN_HEALTHY_SSE_DURATION
+                        }
                         Err(e) => {
                             tracing::debug!("host SSE disconnected: {}", e);
                             false
                         }
                     };
-                    // Item 3: Always sleep backoff + jitter even on clean Ok(()) EOF!
-                    // Reset backoff ONLY if stream yielded an event or stayed healthy >= 10s.
                     if healthy {
                         backoff = Duration::from_millis(250);
                     }
-                    let jitter_ms = rand::thread_rng().gen_range(0..=(backoff.as_millis() as u64 / 4).max(1));
+                    let jitter_ms =
+                        rand::thread_rng().gen_range(0..=(backoff.as_millis() as u64 / 4).max(1));
                     let sleep_dur = backoff + Duration::from_millis(jitter_ms);
                     tokio::select! {
                         _ = shutdown_rx_sse.changed() => break,
@@ -165,14 +196,12 @@ pub async fn start_watch(config: HostConfig) -> Result<RunningWatch> {
     Ok(RunningWatch {
         sock_path,
         state,
-        _daemon_lock: daemon_lock,
         shutdown_tx: Some(shutdown_tx),
     })
 }
 
 async fn handle_watch_conn(ctx: Arc<WatchContext>, stream: UnixStream) -> Result<()> {
     let (reader, mut writer) = stream.into_split();
-    // Item 17: Bound watch.sock reads to 64 KiB and 100ms timeout.
     let limited = reader.take(MAX_WATCH_SOCK_REQUEST_BYTES);
     let mut buf_reader = BufReader::new(limited);
     let mut raw_line = Vec::new();
@@ -242,9 +271,9 @@ async fn dispatch_watch_rpc(ctx: &Arc<WatchContext>, req: Value) -> Value {
             }
         }
 
-        // Item 5: Lazy session upsert.
-        // When cached credentials exist, return IMMEDIATELY (<1ms) and fire hub refresh
-        // asynchronously in the background if throttle elapsed OR cwd/git_branch changed!
+        // Item 5 + Item 13: Lazy session upsert.
+        // Return cached credentials immediately (<1ms) and deduplicate background hub refreshes
+        // using `in_flight_upserts`.
         "upsert_session" => {
             let Some(runtime) = req.get("runtime").and_then(|v| v.as_str()) else {
                 return json!({ "ok": false, "error": "missing runtime" });
@@ -281,24 +310,34 @@ async fn dispatch_watch_rpc(ctx: &Arc<WatchContext>, req: Value) -> Value {
                         throttle_secs > 0 && (now_epoch - c.last_upsert_epoch) >= throttle_secs;
 
                     if metadata_changed || throttle_expired {
-                        let bg_ctx = ctx.clone();
-                        let rt = runtime.to_string();
-                        let sid = session_id.to_string();
-                        let bg_cwd = cwd.clone();
-                        let bg_branch = git_branch.clone();
-                        let bg_pref = preferred_agent_id.clone();
-                        tokio::spawn(async move {
-                            let _ = perform_hub_upsert(
-                                &bg_ctx,
-                                &rt,
-                                &sid,
-                                bg_cwd.as_deref(),
-                                bg_branch.as_deref(),
-                                bg_pref.as_deref(),
-                                true,
-                            )
-                            .await;
-                        });
+                        let key = (runtime.to_string(), session_id.to_string());
+                        let should_spawn = ctx
+                            .in_flight_upserts
+                            .lock()
+                            .map(|mut set| set.insert(key.clone()))
+                            .unwrap_or(false);
+                        if should_spawn {
+                            let bg_ctx = ctx.clone();
+                            let bg_cwd = cwd.clone();
+                            let bg_branch = git_branch.clone();
+                            let bg_pref = preferred_agent_id.clone();
+                            tokio::spawn(async move {
+                                let _guard = InFlightGuard {
+                                    ctx: bg_ctx.clone(),
+                                    key: key.clone(),
+                                };
+                                let _ = perform_hub_upsert(
+                                    &bg_ctx,
+                                    &key.0,
+                                    &key.1,
+                                    bg_cwd.as_deref(),
+                                    bg_branch.as_deref(),
+                                    bg_pref.as_deref(),
+                                    true,
+                                )
+                                .await;
+                            });
+                        }
                     }
 
                     return json!({
@@ -441,7 +480,6 @@ async fn reconcile_inbox_summary(ctx: &WatchContext) -> Result<()> {
             },
             summary.current_event_seq,
         );
-        // Item 4: Schedule headless worker wakes during reconcile when unread_count > 0!
         if a.unread_count > 0 && ctx.workers.is_headless_worker(&a.agent_id) {
             ctx.workers.schedule_wake(&a.agent_id);
         }
@@ -453,9 +491,20 @@ async fn reconcile_inbox_summary(ctx: &WatchContext) -> Result<()> {
     Ok(())
 }
 
+struct SseRunOutcome {
+    yielded_real_event: bool,
+    just_reconciled: bool,
+}
+
+enum FrameAction {
+    RealEvent,
+    Ignored,
+    ReconciledReconnect,
+}
+
 /// Consume `/v1/host/events` until EOF, error, or `resync_required`.
-/// Returns `Ok(yielded_any_event)` so the caller can decide backoff reset cleanly.
-async fn run_host_sse_once(ctx: &WatchContext) -> Result<bool> {
+/// Item 12: Bounded line buffer (1 MiB) and data buffer (2 MiB); distinguishes real events from `resync_required`.
+async fn run_host_sse_once(ctx: &WatchContext) -> Result<SseRunOutcome> {
     let last_seq = ctx.state.get_last_event_seq().unwrap_or(0);
     let url = format!(
         "{}/v1/host/events",
@@ -476,17 +525,23 @@ async fn run_host_sse_once(ctx: &WatchContext) -> Result<bool> {
     }
 
     let mut stream = resp.bytes_stream();
-    // Item 17: Buffer raw bytes until `\n` before UTF-8 decoding (prevents split multi-byte corruption).
     let mut raw_buf: Vec<u8> = Vec::new();
     let mut event_name = String::new();
     let mut event_id: Option<i64> = None;
     let mut data_lines: Vec<String> = Vec::new();
-    let mut yielded_any = false;
+    let mut data_bytes: usize = 0;
+    let mut yielded_real_event = false;
 
     while let Some(chunk) = stream.next().await {
         let bytes = chunk?;
         raw_buf.extend_from_slice(&bytes);
+        if raw_buf.len() > MAX_SSE_LINE_BYTES && !raw_buf.contains(&b'\n') {
+            anyhow::bail!("SSE line exceeds {} byte cap", MAX_SSE_LINE_BYTES);
+        }
         while let Some(pos) = raw_buf.iter().position(|&b| b == b'\n') {
+            if pos > MAX_SSE_LINE_BYTES {
+                anyhow::bail!("SSE line exceeds {} byte cap", MAX_SSE_LINE_BYTES);
+            }
             let mut line_bytes: Vec<u8> = raw_buf.drain(..=pos).collect();
             if line_bytes.ends_with(b"\n") {
                 line_bytes.pop();
@@ -499,14 +554,20 @@ async fn run_host_sse_once(ctx: &WatchContext) -> Result<bool> {
             if raw_line.is_empty() {
                 if !data_lines.is_empty() || !event_name.is_empty() {
                     let data = data_lines.join("\n");
-                    yielded_any = true;
-                    let should_reconnect =
-                        process_sse_frame(ctx, &event_name, event_id, &data).await?;
+                    let action = process_sse_frame(ctx, &event_name, event_id, &data).await?;
                     event_name.clear();
                     event_id = None;
                     data_lines.clear();
-                    if should_reconnect {
-                        return Ok(yielded_any);
+                    data_bytes = 0;
+                    match action {
+                        FrameAction::RealEvent => yielded_real_event = true,
+                        FrameAction::Ignored => {}
+                        FrameAction::ReconciledReconnect => {
+                            return Ok(SseRunOutcome {
+                                yielded_real_event,
+                                just_reconciled: true,
+                            });
+                        }
                     }
                 }
                 continue;
@@ -519,29 +580,35 @@ async fn run_host_sse_once(ctx: &WatchContext) -> Result<bool> {
             } else if let Some(v) = raw_line.strip_prefix("id:") {
                 event_id = v.trim().parse::<i64>().ok();
             } else if let Some(v) = raw_line.strip_prefix("data:") {
-                data_lines.push(v.trim_start().to_string());
+                let piece = v.trim_start().to_string();
+                data_bytes = data_bytes.saturating_add(piece.len());
+                if data_bytes > MAX_SSE_DATA_BYTES {
+                    anyhow::bail!("SSE frame data exceeds {} byte cap", MAX_SSE_DATA_BYTES);
+                }
+                data_lines.push(piece);
             }
         }
     }
-    Ok(yielded_any)
+    Ok(SseRunOutcome {
+        yielded_real_event,
+        just_reconciled: false,
+    })
 }
 
-/// Process a single SSE frame. Returns `Ok(true)` if the stream should reconnect (e.g. after `resync_required`).
 async fn process_sse_frame(
     ctx: &WatchContext,
     event_name: &str,
     _event_id: Option<i64>,
     data: &str,
-) -> Result<bool> {
-    // Item 4: Propagate errors on `resync_required` and break/reconnect cleanly after reconciling!
+) -> Result<FrameAction> {
     if event_name == "resync_required" {
         tracing::warn!("SSE resync_required received; reconciling inbox summary and reconnecting");
         reconcile_inbox_summary(ctx).await?;
-        return Ok(true);
+        return Ok(FrameAction::ReconciledReconnect);
     }
 
     let Ok(ev) = serde_json::from_str::<StreamEvent>(data) else {
-        return Ok(false);
+        return Ok(FrameAction::Ignored);
     };
 
     if let Ok(payload) = serde_json::from_str::<Value>(&ev.payload_json) {
@@ -560,7 +627,6 @@ async fn process_sse_frame(
                 if ctx.workers.is_headless_worker(agent_id) {
                     ctx.workers.schedule_wake(agent_id);
                 } else {
-                    // Static notification text only (never raw untrusted peer text!)
                     let msg = if unread == 1 {
                         "1 unread message in APO inbox.".to_string()
                     } else {
@@ -575,5 +641,5 @@ async fn process_sse_frame(
     if let Ok(next_seq) = ctx.state.advance_last_event_seq(ev.event_seq) {
         let _ = ctx.seq_tx.send(next_seq);
     }
-    Ok(false)
+    Ok(FrameAction::RealEvent)
 }

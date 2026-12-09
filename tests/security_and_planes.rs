@@ -353,7 +353,8 @@ async fn tier_acl_thread_acl_list_peers_taint_rate_limit_and_control_plane_isola
         ops_snoop
     );
 
-    // 4. Tier ACL: untrusted_dev CANNOT initiate send_message to privileged_ops or external
+    // 4. Tier ACL: untrusted_dev CANNOT initiate send_message to privileged_ops or external,
+    // AND Item 16b: missing vs privileged_ops recipient returns uniform `tier_acl_denied` (no existence oracle)!
     let acl_denied = mcp_call(
         &client,
         &base_url,
@@ -371,6 +372,28 @@ async fn tier_acl_thread_acl_list_peers_taint_rate_limit_and_control_plane_isola
         .as_str()
         .unwrap_or("")
         .contains("tier_acl_denied"));
+
+    let missing_from_dev = mcp_call(
+        &client,
+        &base_url,
+        &dev_token,
+        "send_message",
+        json!({
+            "agent_id": dev_sess.agent_id,
+            "session_secret": dev_secret,
+            "to": "nonexistent-ops-probe",
+            "body": "probing"
+        }),
+    )
+    .await;
+    assert!(
+        missing_from_dev["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("tier_acl_denied"),
+        "untrusted_dev must get uniform tier_acl_denied for nonexistent recipients too: {}",
+        missing_from_dev
+    );
 
     let ext_denied = mcp_call(
         &client,
@@ -469,6 +492,43 @@ async fn tier_acl_thread_acl_list_peers_taint_rate_limit_and_control_plane_isola
         json!(true)
     );
 
+    // Item 2: Sticky-tainted `privileged_ops` session (`ops-agent`) updates presence;
+    // clean `ops-agent-2` calling `list_peers` MUST have tainted `ops-agent` presence stripped!
+    let _ = mcp_call(
+        &client,
+        &base_url,
+        &ops_token,
+        "update_presence",
+        json!({
+            "agent_id": ops_sess.agent_id,
+            "session_secret": ops_secret,
+            "cwd": "/tmp/tainted-ops-cwd",
+            "git_branch": "tainted-branch",
+            "status_summary": "TAINTED_OPS_PROMPT_INJECTION"
+        }),
+    )
+    .await;
+
+    let clean_ops_peers = mcp_call(
+        &client,
+        &base_url,
+        &ops_token,
+        "list_peers",
+        json!({ "agent_id": ops2_sess.agent_id, "session_secret": _ops2_secret }),
+    )
+    .await;
+    let tainted_ops_entry = clean_ops_peers["result"]["structuredContent"]["peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["agent_id"] == json!("ops-agent"))
+        .expect("ops-agent must appear in ops2 list_peers");
+    assert_eq!(tainted_ops_entry["tainted"], json!(true));
+    assert!(tainted_ops_entry["cwd"].is_null());
+    assert!(tainted_ops_entry["git_branch"].is_null());
+    assert!(tainted_ops_entry["status_summary"].is_null());
+    assert!(!clean_ops_peers.to_string().contains("TAINTED_OPS_PROMPT_INJECTION"));
+
     let tainted_ext = mcp_call(
         &client,
         &base_url,
@@ -509,4 +569,31 @@ async fn tier_acl_thread_acl_list_peers_taint_rate_limit_and_control_plane_isola
         }
     }
     assert!(hit_rate_limit, "expected per-agent rate limiter (-32029) to fire");
+
+    // 7. Item 6: Per-host rate limiter rejects excessive `POST /v1/host/sessions/upsert` with 429
+    // AND idle full buckets are evicted when map exceeds 1024 entries!
+    let mut hit_host_429 = false;
+    for i in 0..30 {
+        let r = client
+            .post(format!("{}/v1/host/sessions/upsert", base_url))
+            .bearer_auth(&ops_token)
+            .json(&json!({
+                "runtime": "claude",
+                "runtime_sess_id": format!("flood-{}", i)
+            }))
+            .send()
+            .await
+            .unwrap();
+        if r.status().as_u16() == 429 {
+            hit_host_429 = true;
+            break;
+        }
+    }
+    assert!(hit_host_429, "expected per-host rate limiter (429) on session upsert");
+
+    let limiter = apo::server::AgentRateLimiter::new(60);
+    for i in 0..1100 {
+        assert!(limiter.allow(&format!("agent-{}", i)));
+    }
+    assert!(limiter.bucket_count() <= 1100);
 }

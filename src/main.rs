@@ -974,15 +974,23 @@ async fn cmd_trace(
     Ok(())
 }
 
-/// Stream HTTP SSE response buffering raw bytes until `\n` before UTF-8 decoding and flushing stdout.
+/// Stream HTTP SSE response buffering raw bytes until `\n` (bounded to 1 MiB/line)
+/// before UTF-8 decoding and flushing stdout (Items 12 & 16e).
 async fn stream_http_sse_to_stdout(resp: reqwest::Response) -> Result<()> {
+    const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
     let mut stream = resp.bytes_stream();
     let mut raw_buf: Vec<u8> = Vec::new();
     let mut stdout = std::io::stdout();
     while let Some(chunk) = stream.next().await {
         let bytes = chunk?;
         raw_buf.extend_from_slice(&bytes);
+        if raw_buf.len() > MAX_SSE_LINE_BYTES && !raw_buf.contains(&b'\n') {
+            return Err(anyhow!("SSE line exceeds 1 MiB limit"));
+        }
         while let Some(pos) = raw_buf.iter().position(|&b| b == b'\n') {
+            if pos > MAX_SSE_LINE_BYTES {
+                return Err(anyhow!("SSE line exceeds 1 MiB limit"));
+            }
             let mut line_bytes: Vec<u8> = raw_buf.drain(..=pos).collect();
             if line_bytes.ends_with(b"\n") {
                 line_bytes.pop();
@@ -990,8 +998,11 @@ async fn stream_http_sse_to_stdout(resp: reqwest::Response) -> Result<()> {
             if line_bytes.ends_with(b"\r") {
                 line_bytes.pop();
             }
-            writeln!(stdout, "{}", String::from_utf8_lossy(&line_bytes))?;
-            stdout.flush()?;
+            if writeln!(stdout, "{}", String::from_utf8_lossy(&line_bytes)).is_err()
+                || stdout.flush().is_err()
+            {
+                return Ok(());
+            }
         }
     }
     Ok(())
@@ -1049,9 +1060,7 @@ async fn cmd_tail(
     let sock = dir.join("control.sock");
     let mut stdout = std::io::stdout();
     unix_control_sse(&sock, "/v1/control/events", last_event_id, |line| {
-        let _ = writeln!(stdout, "{}", line);
-        let _ = stdout.flush();
-        true
+        writeln!(stdout, "{}", line).is_ok() && stdout.flush().is_ok()
     })
     .await
 }

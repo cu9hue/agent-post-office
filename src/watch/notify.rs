@@ -39,7 +39,8 @@ pub fn build_notification_argv(
                 "-message".to_string(),
                 guard_leading_dash(message),
             ];
-            if let Some(u) = url {
+            // Item 16d: Strictly validate URL scheme is http:// or https:// before passing to -open.
+            if let Some(u) = url.filter(|u| u.starts_with("http://") || u.starts_with("https://")) {
                 args.push("-open".to_string());
                 args.push(u.to_string());
             }

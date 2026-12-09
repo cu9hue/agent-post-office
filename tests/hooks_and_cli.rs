@@ -532,7 +532,30 @@ fn cli_init_enroll_install_merge_idempotency_halt_resume_audit_verify_and_doctor
     assert_eq!(merged_cfg.headless_workers.len(), 1);
     assert_eq!(merged_cfg.headless_workers[0].agent_id, "gpu-worker-1");
 
-    // Verify Claude & Antigravity hook files have single-quoted `--config` and ZERO duplicates on reinstall
+    // Verify Claude & Antigravity hook files have single-quoted `--config`, 0600 mode (Item 7),
+    // and ZERO duplicates on reinstall, plus systemd_quote escaping (Item 16c)
+    assert_eq!(
+        apo::watch::install::systemd_quote("/opt/a%b/$HOME/apo"),
+        "\"/opt/a%%b/$$HOME/apo\""
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for p in [
+            fake_home.join(".claude/settings.json"),
+            fake_home.join(".gemini/config/hooks.json"),
+            fake_home.join(".gemini/config/mcp_config.json"),
+        ] {
+            let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode,
+                0o600,
+                "install must preserve/set 0600 on {}",
+                p.display()
+            );
+        }
+    }
+
     let claude_json: Value = serde_json::from_str(
         &std::fs::read_to_string(fake_home.join(".claude/settings.json")).unwrap(),
     )

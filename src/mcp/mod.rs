@@ -107,15 +107,47 @@ where
         if trimmed.is_empty() {
             continue;
         }
-        let parsed: Result<JsonRpcRequest, _> = serde_json::from_str(trimmed);
-        let req = match parsed {
-            Ok(r) => r,
+        // Item 15: Parse raw JSON first to distinguish -32700 (parse error) from
+        // -32600 (invalid request schema or unsupported batch array).
+        let raw_val: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
             Err(e) => {
-                // JSON-RPC 2.0 Section 5: parse error ALWAYS serializes `"id": null`.
                 let err_resp = JsonRpcResponse::err(
                     None,
                     -32700,
                     format!("parse error: {}", e),
+                    None,
+                );
+                let mut out = serde_json::to_string(&err_resp)?;
+                out.push('\n');
+                writer.write_all(out.as_bytes()).await?;
+                writer.flush().await?;
+                continue;
+            }
+        };
+
+        if raw_val.is_array() || !raw_val.is_object() {
+            let err_resp = JsonRpcResponse::err(
+                None,
+                -32600,
+                "invalid request: expected JSON-RPC 2.0 request object (batch arrays unsupported)",
+                None,
+            );
+            let mut out = serde_json::to_string(&err_resp)?;
+            out.push('\n');
+            writer.write_all(out.as_bytes()).await?;
+            writer.flush().await?;
+            continue;
+        }
+
+        let maybe_id = raw_val.get("id").cloned();
+        let req: JsonRpcRequest = match serde_json::from_value(raw_val) {
+            Ok(r) => r,
+            Err(e) => {
+                let err_resp = JsonRpcResponse::err(
+                    maybe_id,
+                    -32600,
+                    format!("invalid request: {}", e),
                     None,
                 );
                 let mut out = serde_json::to_string(&err_resp)?;

@@ -143,14 +143,39 @@ async fn e2e_two_agent_messaging_sse_replay_resync_halt_and_jsonrpc_compliance()
         serde_json::from_str(&line).unwrap()
     }
 
-    // Item 15: Malformed JSON returns JSON-RPC error with explicit `"id": null`!
+    // Item 15: Malformed JSON returns -32700 with explicit `"id": null`;
+    // invalid request schema & batch array return -32600!
     client_write.write_all(b"{not-valid-json\n").await.unwrap();
     client_write.flush().await.unwrap();
     let parse_err_line = resp_lines.next_line().await.unwrap().unwrap();
     assert!(
-        parse_err_line.contains("\"id\":null"),
-        "JSON-RPC parse error MUST serialize explicit \"id\": null, got: {}",
+        parse_err_line.contains("\"id\":null") && parse_err_line.contains("-32700"),
+        "JSON-RPC parse error MUST serialize explicit \"id\": null and -32700, got: {}",
         parse_err_line
+    );
+
+    client_write
+        .write_all(b"[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}]\n")
+        .await
+        .unwrap();
+    client_write.flush().await.unwrap();
+    let batch_err_line = resp_lines.next_line().await.unwrap().unwrap();
+    assert!(
+        batch_err_line.contains("\"id\":null") && batch_err_line.contains("-32600"),
+        "batch array must return -32600, got: {}",
+        batch_err_line
+    );
+
+    client_write
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":99}\n")
+        .await
+        .unwrap();
+    client_write.flush().await.unwrap();
+    let schema_err_line = resp_lines.next_line().await.unwrap().unwrap();
+    assert!(
+        schema_err_line.contains("\"id\":99") && schema_err_line.contains("-32600"),
+        "missing method object must return -32600 with id=99, got: {}",
+        schema_err_line
     );
 
     // Item 15: protocolVersion negotiation + notification silence (no stdout for `id: None`)
@@ -358,6 +383,25 @@ async fn e2e_two_agent_messaging_sse_replay_resync_halt_and_jsonrpc_compliance()
     let sse_text = String::from_utf8_lossy(&first_chunk);
     assert!(sse_text.contains("id:") && sse_text.contains("event:"));
 
+    // Item 8: Last-Event-ID: i64::MAX must NOT overflow; negative Last-Event-ID returns 400!
+    let max_id_resp = http
+        .get(format!("{}/v1/host/events", base_url))
+        .bearer_auth(&host_token)
+        .header("last-event-id", i64::MAX.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(max_id_resp.status().as_u16(), 200);
+
+    let neg_id_resp = http
+        .get(format!("{}/v1/host/events", base_url))
+        .bearer_auth(&host_token)
+        .header("last-event-id", "-5")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(neg_id_resp.status().as_u16(), 400);
+
     // Item 6: Test Last-Event-ID: 0 when min_retained_event_seq > 1 -> resync_required!
     db.set_min_retained_event_seq(seq1 + 50).await.unwrap();
     let resync_zero = http
@@ -524,7 +568,47 @@ async fn worker_scheduler_dirty_rewake_and_argv_safe_notifications() {
         run_count
     );
 
-    // 3. Item 25: Argv-safe notification builders (/usr/bin/osascript + leading `-` guard)
+    // 2b. Item 5: WorkerScheduler delayed retry when external process holds flock!
+    let ext_lock_path = tmp.path().join("ext-contention.lock");
+    let ext_log = tmp.path().join("ext-runs.log");
+    let ext_script = tmp.path().join("ext-worker.sh");
+    std::fs::write(
+        &ext_script,
+        format!("#!/bin/sh\necho ran >> '{}'\n", ext_log.display()),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&ext_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let ext_scheduler = WorkerScheduler::new(vec![HeadlessWorkerConfig {
+        agent_id: "ext-worker".into(),
+        command: vec![ext_script.to_string_lossy().into()],
+        cwd: tmp.path().to_string_lossy().into(),
+        debounce_ms: 20,
+        lock_path: ext_lock_path.to_string_lossy().into(),
+    }]);
+    let ext_guard = FlockGuard::try_acquire(&ext_lock_path).unwrap().unwrap();
+    ext_scheduler.schedule_wake("ext-worker");
+    // Wait long enough for initial wake attempt to hit Ok(false) (external flock held), then release lock
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    drop(ext_guard);
+    // Wait for delayed retry (~500ms) to launch worker cleanly!
+    let mut ext_ran = false;
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if ext_log.exists() && !std::fs::read_to_string(&ext_log).unwrap().is_empty() {
+            ext_ran = true;
+            break;
+        }
+    }
+    assert!(
+        ext_ran,
+        "WorkerScheduler must retry and run after external flock contention clears"
+    );
+
+    // 3. Item 25 + Item 16d: Argv-safe notification builders (/usr/bin/osascript, leading `-` guard, http/https URL guard)
     let (prog, args) = build_notification_argv(
         "osascript",
         "APO \"$(rm -rf /)\"",
@@ -549,4 +633,16 @@ async fn worker_scheduler_dirty_rewake_and_argv_safe_notifications() {
     assert!(!tn_args[1].starts_with('-'), "leading dash must be guarded");
     assert!(!tn_args[3].starts_with('-'), "leading dash must be guarded");
     assert!(tn_args.contains(&"-open".to_string()));
+
+    let (_, bad_url_args) = build_notification_argv(
+        "terminal_notifier",
+        "APO",
+        "msg",
+        Some("file:///etc/passwd"),
+    )
+    .unwrap();
+    assert!(
+        !bad_url_args.contains(&"-open".to_string()),
+        "non-http(s) URL must not be passed to terminal-notifier -open"
+    );
 }
