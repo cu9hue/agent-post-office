@@ -148,6 +148,25 @@ pub fn verify_audit_chain(
     checkpoint_path: Option<&Path>,
     trusted_public_hex: Option<&str>,
 ) -> Result<AuditVerifyReport> {
+    verify_audit_chain_inner(conn, checkpoint_path, trusted_public_hex, None)
+}
+
+/// Verify the `audit_events` hash chain and drop-copy checkpoints against a multi-key `(kid, public_hex)`
+/// hub keyring so checkpoints signed before a key rotation continue to verify cleanly.
+pub fn verify_audit_chain_keyring(
+    conn: &Connection,
+    checkpoint_path: Option<&Path>,
+    trusted_keys: &[(String, String)],
+) -> Result<AuditVerifyReport> {
+    verify_audit_chain_inner(conn, checkpoint_path, None, Some(trusted_keys))
+}
+
+fn verify_audit_chain_inner(
+    conn: &Connection,
+    checkpoint_path: Option<&Path>,
+    trusted_public_hex: Option<&str>,
+    trusted_keyring: Option<&[(String, String)]>,
+) -> Result<AuditVerifyReport> {
     // Item 4: Snapshot checkpoint file into memory BEFORE querying `audit_events` so a concurrent
     // background checkpoint writer can never cause a false-positive `missing audit seq`.
     let checkpoint_snapshot: Option<Option<String>> = match checkpoint_path {
@@ -251,9 +270,10 @@ pub fn verify_audit_chain(
                     non_empty_lines += 1;
                     match serde_json::from_str::<AuditCheckpoint>(line) {
                         Ok(cp) => {
-                            let sig_ok = match trusted_public_hex {
-                                Some(pinned) => cp.verify_pinned(pinned),
-                                None => Err(anyhow::anyhow!(
+                            let sig_ok = match (trusted_keyring, trusted_public_hex) {
+                                (Some(ring), _) if !ring.is_empty() => cp.verify_pinned_keyring(ring),
+                                (_, Some(pinned)) => cp.verify_pinned(pinned),
+                                _ => Err(anyhow::anyhow!(
                                     "no trusted hub public key pinned for checkpoint verification"
                                 )),
                             };

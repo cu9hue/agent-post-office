@@ -1,14 +1,17 @@
 pub mod audit;
 pub mod models;
+pub mod phase2;
 pub mod schema;
 
 use crate::config::BrokerLimits;
 use crate::crypto::{
-    chmod_sqlite_sidecars_0600, constant_time_eq, format_utc_rfc3339, generate_id, generate_token,
-    normalize_rfc3339_utc, set_dir_mode_0700, set_file_mode_0600, sha256_hex, utc_now_rfc3339,
-    KeyPair,
+    chmod_sqlite_sidecars_0600, compute_expiry_rfc3339, constant_time_eq, format_utc_rfc3339,
+    generate_id, generate_token, normalize_rfc3339_utc, set_dir_mode_0700, set_file_mode_0600,
+    sha256_hex, utc_now_rfc3339, KeyPair,
 };
-use crate::db::audit::{append_audit_in_tx, verify_audit_chain, write_signed_checkpoint};
+use crate::db::audit::{
+    append_audit_in_tx, verify_audit_chain, verify_audit_chain_keyring, write_signed_checkpoint,
+};
 use crate::db::models::*;
 use crate::policy::{
     check_send_policy, compute_tainted_flag, format_address, halt_scopes_for_send, parse_address,
@@ -146,7 +149,7 @@ impl Database {
 
     /// Single-writer `BEGIN IMMEDIATE` transaction that broadcasts returned `StreamEvent`s
     /// immediately after `COMMIT` from inside the writer actor before the next transaction runs.
-    async fn write_tx_emitting<F, T>(&self, f: F) -> Result<T, ApoError>
+    pub(crate) async fn write_tx_emitting<F, T>(&self, f: F) -> Result<T, ApoError>
     where
         F: FnOnce(&Connection) -> Result<(T, Vec<StreamEvent>), ApoError> + Send + 'static,
         T: Send + 'static,
@@ -939,7 +942,7 @@ impl Database {
 
             let msg_id = generate_id("msg");
             let trace_id = generate_id("trc");
-            let expires_at = format_utc_rfc3339(now_dt + Duration::seconds(ttl_secs));
+            let expires_at = compute_expiry_rfc3339(now_dt, ttl_secs);
 
             conn.execute(
                 "INSERT INTO messages (
@@ -1325,7 +1328,7 @@ impl Database {
 
                 let msg_id = generate_id("msg");
                 let trace_id = parent.trace_id.clone();
-                let expires_at = format_utc_rfc3339(now_dt + Duration::seconds(ttl_secs));
+                let expires_at = compute_expiry_rfc3339(now_dt, ttl_secs);
 
                 conn.execute(
                     "INSERT INTO messages (
@@ -1476,7 +1479,7 @@ impl Database {
         self.write_tx_emitting(move |conn| {
             let now_dt = Utc::now();
             let now = format_utc_rfc3339(now_dt);
-            let lease_until = format_utc_rfc3339(now_dt + Duration::seconds(lease_ttl_secs));
+            let lease_until = compute_expiry_rfc3339(now_dt, lease_ttl_secs);
 
             conn.execute(
                 "UPDATE sessions SET last_seen_at = ?1 WHERE agent_id = ?2",
@@ -2082,6 +2085,23 @@ impl Database {
             let now = utc_now_rfc3339();
             let deleted = conn.execute("DELETE FROM halts WHERE scope = ?1", params![scope])?;
             if deleted > 0 {
+                // Immediately release only matching deferred pending outbox rows on `apo resume`.
+                if scope == "global" {
+                    conn.execute(
+                        "UPDATE outbox SET next_retry_at = ?1 WHERE status = 'pending' AND locked_until IS NULL",
+                        params![now],
+                    )?;
+                } else if let Some(cid) = scope.strip_prefix("contact:") {
+                    conn.execute(
+                        "UPDATE outbox SET next_retry_at = ?1 WHERE status = 'pending' AND locked_until IS NULL AND contact_id = ?2",
+                        params![now, cid],
+                    )?;
+                } else if let Some(aid) = scope.strip_prefix("agent:") {
+                    conn.execute(
+                        "UPDATE outbox SET next_retry_at = ?1 WHERE status = 'pending' AND locked_until IS NULL AND sender_agent_id = ?2",
+                        params![now, aid],
+                    )?;
+                }
                 let details = json!({ "scope": scope }).to_string();
                 append_audit_in_tx(
                     conn,
@@ -2367,6 +2387,29 @@ impl Database {
         .await
     }
 
+    pub fn verify_audit_keyring_sync(
+        &self,
+        checkpoint_path: Option<&Path>,
+        trusted_keys: &[(String, String)],
+    ) -> Result<AuditVerifyReport, ApoError> {
+        let ring = trusted_keys.to_vec();
+        self.read_sync(|conn| {
+            verify_audit_chain_keyring(conn, checkpoint_path, &ring).map_err(ApoError::Internal)
+        })
+    }
+
+    pub async fn verify_audit_keyring(
+        &self,
+        checkpoint_path: Option<PathBuf>,
+        trusted_keys: Vec<(String, String)>,
+    ) -> Result<AuditVerifyReport, ApoError> {
+        self.read(move |conn| {
+            verify_audit_chain_keyring(conn, checkpoint_path.as_deref(), &trusted_keys)
+                .map_err(ApoError::Internal)
+        })
+        .await
+    }
+
     pub fn write_checkpoint_sync(
         &self,
         key: &KeyPair,
@@ -2432,7 +2475,7 @@ fn row_to_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
     })
 }
 
-fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
+pub(crate) fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
     Ok(Message {
         id: r.get(0)?,
         origin_owner: r.get(1)?,
@@ -2469,7 +2512,7 @@ fn row_to_stream_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<StreamEvent> {
     })
 }
 
-fn load_message(conn: &Connection, msg_id: &str) -> Result<Message, ApoError> {
+pub(crate) fn load_message(conn: &Connection, msg_id: &str) -> Result<Message, ApoError> {
     conn.query_row(
         "SELECT id, origin_owner, remote_msg_id, client_msg_id, in_reply_to,
                 thread_id, thread_seq, trace_id, direction, from_addr, to_addr,
@@ -2483,7 +2526,7 @@ fn load_message(conn: &Connection, msg_id: &str) -> Result<Message, ApoError> {
     .ok_or_else(|| ApoError::NotFound(format!("message not found: {}", msg_id)))
 }
 
-fn find_message_by_client_id(
+pub(crate) fn find_message_by_client_id(
     conn: &Connection,
     origin_owner: &str,
     from_addr: &str,
@@ -2503,7 +2546,7 @@ fn find_message_by_client_id(
         .optional()?)
 }
 
-fn load_message_state(conn: &Connection, msg_id: &str) -> Result<MessageState, ApoError> {
+pub(crate) fn load_message_state(conn: &Connection, msg_id: &str) -> Result<MessageState, ApoError> {
     conn.query_row(
         "SELECT message_id, state, version, expires_at, claimed_by, lease_until, fence_token, updated_at
          FROM message_state WHERE message_id = ?1",
@@ -2525,7 +2568,7 @@ fn load_message_state(conn: &Connection, msg_id: &str) -> Result<MessageState, A
     .ok_or_else(|| ApoError::NotFound(format!("message_state not found: {}", msg_id)))
 }
 
-fn check_halts_in_tx(conn: &Connection, scopes: &[String]) -> Result<Option<Halt>, ApoError> {
+pub(crate) fn check_halts_in_tx(conn: &Connection, scopes: &[String]) -> Result<Option<Halt>, ApoError> {
     for scope in scopes {
         let found: Option<Halt> = conn
             .query_row(
@@ -2649,7 +2692,7 @@ fn resolve_and_advance_thread_in_tx(
     }
 }
 
-fn ensure_thread_participant(
+pub(crate) fn ensure_thread_participant(
     conn: &Connection,
     thread_id: &str,
     owner: &str,
@@ -2667,8 +2710,8 @@ fn ensure_thread_participant(
 /// and `"expired"` is excluded so ONLY dedicated `expire_message_cas_in_tx` can expire a message (Item 10).
 pub fn is_valid_state_transition(from: &str, to: &str) -> bool {
     match from {
-        "queued" => matches!(to, "pending_approval" | "delivered" | "rejected"),
-        "pending_approval" => matches!(to, "delivered" | "rejected"),
+        "queued" => matches!(to, "pending_approval" | "delivered" | "in_progress" | "rejected"),
+        "pending_approval" => matches!(to, "queued" | "delivered" | "completed" | "rejected"),
         "delivered" => matches!(to, "in_progress" | "completed" | "rejected"),
         // `in_progress -> in_progress` allows expired-lease re-claim with fresh fence_token;
         // `in_progress -> delivered` allows lease sweeper redelivery.
@@ -2679,7 +2722,7 @@ pub fn is_valid_state_transition(from: &str, to: &str) -> bool {
 
 /// Normal Transition CAS matching RFC-0001 Section 8.3 with absorbing terminal states & edge check.
 #[allow(clippy::too_many_arguments)]
-fn transition_state_cas_in_tx(
+pub(crate) fn transition_state_cas_in_tx(
     conn: &Connection,
     message_id: &str,
     expected_state: &str,
@@ -2737,7 +2780,7 @@ fn transition_state_cas_in_tx(
 
 /// Dedicated Expiry CAS matching RFC-0001 Section 8.3.
 /// When `owner` is provided, also emits a `message.expired` `StreamEvent` with refreshed `unread_count` (Item 9).
-fn expire_message_cas_in_tx(
+pub(crate) fn expire_message_cas_in_tx(
     conn: &Connection,
     message_id: &str,
     now: &str,
@@ -2835,9 +2878,16 @@ fn expire_overdue_in_tx(
     owner: &str,
 ) -> Result<(usize, Vec<StreamEvent>), ApoError> {
     let mut stmt = conn.prepare(
-        "SELECT message_id FROM message_state
-         WHERE expires_at IS NOT NULL AND expires_at <= ?1
-           AND state NOT IN ('completed', 'rejected', 'expired')",
+        "SELECT ms.message_id FROM message_state ms
+         WHERE ms.expires_at IS NOT NULL AND ms.expires_at <= ?1
+           AND ms.state NOT IN ('completed', 'rejected', 'expired')
+           AND NOT EXISTS (
+               SELECT 1 FROM outbox o
+               WHERE o.message_id = ms.message_id
+                 AND o.status = 'pending'
+                 AND o.locked_until IS NOT NULL
+                 AND o.locked_until > ?1
+           )",
     )?;
     let ids: Vec<String> = stmt
         .query_map(params![now], |r| r.get(0))?
@@ -2860,7 +2910,7 @@ fn expire_overdue_in_tx(
 }
 
 /// Deliverable messages for an address: strictly `state = 'delivered'` or expired `in_progress` lease.
-fn count_deliverable_for_addr(conn: &Connection, addr: &str, now: &str) -> Result<i64, ApoError> {
+pub(crate) fn count_deliverable_for_addr(conn: &Connection, addr: &str, now: &str) -> Result<i64, ApoError> {
     let count: i64 = conn.query_row(
         "SELECT COUNT(*)
          FROM messages m
@@ -2877,7 +2927,7 @@ fn count_deliverable_for_addr(conn: &Connection, addr: &str, now: &str) -> Resul
     Ok(count)
 }
 
-fn insert_stream_event_in_tx(
+pub(crate) fn insert_stream_event_in_tx(
     conn: &Connection,
     ts: &str,
     event_type: &str,
@@ -2901,7 +2951,7 @@ fn insert_stream_event_in_tx(
     })
 }
 
-fn current_max_stream_seq(conn: &Connection) -> Result<i64, ApoError> {
+pub(crate) fn current_max_stream_seq(conn: &Connection) -> Result<i64, ApoError> {
     let seq: i64 = conn.query_row(
         "SELECT COALESCE(MAX(event_seq), 0) FROM stream_events",
         [],

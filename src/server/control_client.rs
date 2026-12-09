@@ -5,10 +5,28 @@ use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
 use serde_json::Value;
 use std::path::Path;
+use std::time::Duration;
 use tokio::net::UnixStream;
+
+const CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Send an HTTP/1.1 request over the Human Control Plane Unix socket (`control.sock`).
 pub async fn unix_control_request(
+    sock_path: &Path,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+    bearer_token: Option<&str>,
+) -> Result<(u16, Value)> {
+    tokio::time::timeout(
+        CONTROL_REQUEST_TIMEOUT,
+        unix_control_request_inner(sock_path, method, uri, body, bearer_token),
+    )
+    .await
+    .map_err(|_| anyhow!("control.sock request timed out after {}s", CONTROL_REQUEST_TIMEOUT.as_secs()))?
+}
+
+async fn unix_control_request_inner(
     sock_path: &Path,
     method: Method,
     uri: &str,

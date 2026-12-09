@@ -111,6 +111,16 @@ impl KeyPair {
         hex::encode(self.verifying.as_bytes())
     }
 
+    /// `lowercase_hex(sha256(raw_32B_ed25519_pubkey))` per RFC-0001 §8.1.
+    pub fn pubkey_fingerprint(&self) -> String {
+        sha256_hex(self.verifying.as_bytes())
+    }
+
+    /// Internal 32-byte key material used to derive hub-local MACs (e.g. per-form CSRF tokens).
+    pub(crate) fn secret_bytes(&self) -> [u8; 32] {
+        self.signing.to_bytes()
+    }
+
     pub fn to_stored(&self) -> StoredKeypair {
         StoredKeypair {
             kid: self.kid.clone(),
@@ -169,6 +179,218 @@ pub fn verify_ed25519(public_hex: &str, payload: &[u8], signature_hex: &str) -> 
     Ok(verifying.verify(payload, &sig).is_ok())
 }
 
+/// Maximum message/lease TTL allowed (365 days) to prevent `chrono::Duration` overflow panics
+/// and 5-digit RFC-3339 years that break SQLite lexical timestamp comparisons.
+pub const MAX_TTL_SECS: i64 = 31_536_000;
+
+/// Safely compute `now_dt + clamp(ttl_secs, 1..=MAX_TTL_SECS)` as RFC-3339 UTC without panicking.
+pub fn compute_expiry_rfc3339(now_dt: DateTime<Utc>, ttl_secs: i64) -> String {
+    let clamped = ttl_secs.clamp(1, MAX_TTL_SECS);
+    let expiry = now_dt
+        .checked_add_signed(chrono::Duration::seconds(clamped))
+        .unwrap_or(now_dt);
+    format_utc_rfc3339(expiry)
+}
+
+/// Normalize a canonical `public_authority` per RFC-0001 §8.1:
+/// lowercase hostname, default `:443` stripped.
+pub fn normalize_public_authority(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    let without_scheme = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+        .unwrap_or(&lower);
+    let authority = without_scheme.split('/').next().unwrap_or("");
+    authority
+        .strip_suffix(":443")
+        .unwrap_or(authority)
+        .to_string()
+}
+
+/// Compute `lowercase_hex(sha256(raw_32B_ed25519_pubkey))` from a 64-char hex Ed25519 public key.
+pub fn pubkey_fingerprint_from_hex(public_hex: &str) -> Result<String> {
+    let pub_bytes = hex::decode(public_hex.trim()).context("decode pubkey hex")?;
+    let pub_arr: [u8; 32] = pub_bytes
+        .try_into()
+        .map_err(|_| anyhow!("invalid ed25519 pubkey length (expected 32 bytes)"))?;
+    Ok(sha256_hex(&pub_arr))
+}
+
+/// Canonical length-prefixed Ed25519 signing preimage per RFC-0001 §8.1:
+/// `("apo-v1", method, public_authority, path_and_query, X-APO-Sender,
+///   recipient_pubkey_fp, X-APO-Key-Id, X-APO-Timestamp, X-APO-Nonce,
+///   Content-Type, lowercase_hex(sha256(raw_body)))`
+#[allow(clippy::too_many_arguments)]
+pub fn federation_signing_preimage(
+    method: &str,
+    public_authority: &str,
+    path_and_query: &str,
+    sender: &str,
+    recipient_pubkey_fp: &str,
+    key_id: &str,
+    timestamp: &str,
+    nonce: &str,
+    content_type: &str,
+    body_sha256_hex: &str,
+) -> Vec<u8> {
+    length_prefixed_bytes(&[
+        b"apo-v1",
+        method.as_bytes(),
+        public_authority.as_bytes(),
+        path_and_query.as_bytes(),
+        sender.as_bytes(),
+        recipient_pubkey_fp.as_bytes(),
+        key_id.as_bytes(),
+        timestamp.as_bytes(),
+        nonce.as_bytes(),
+        content_type.as_bytes(),
+        body_sha256_hex.as_bytes(),
+    ])
+}
+
+/// Parse `X-APO-Timestamp` header (accepts RFC-3339 UTC or integer Unix seconds).
+pub fn parse_federation_timestamp(raw: &str) -> Result<DateTime<Utc>> {
+    let trimmed = raw.trim();
+    if let Ok(secs) = trimmed.parse::<i64>() {
+        return DateTime::<Utc>::from_timestamp(secs, 0)
+            .ok_or_else(|| anyhow!("out-of-range unix timestamp: {}", trimmed));
+    }
+    let dt = DateTime::parse_from_rfc3339(trimmed)
+        .with_context(|| format!("invalid X-APO-Timestamp: {}", trimmed))?;
+    Ok(dt.with_timezone(&Utc))
+}
+
+/// Canonical deterministic JSON serialization (recursively sorted object keys, no whitespace).
+pub fn canonical_json(value: &serde_json::Value) -> String {
+    fn write_canonical(val: &serde_json::Value, out: &mut String) {
+        match val {
+            serde_json::Value::Null => out.push_str("null"),
+            serde_json::Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            serde_json::Value::Number(n) => out.push_str(&n.to_string()),
+            serde_json::Value::String(s) => {
+                out.push_str(&serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string()));
+            }
+            serde_json::Value::Array(arr) => {
+                out.push('[');
+                for (i, item) in arr.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write_canonical(item, out);
+                }
+                out.push(']');
+            }
+            serde_json::Value::Object(map) => {
+                out.push('{');
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                for (i, k) in keys.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&serde_json::to_string(k).unwrap_or_else(|_| "\"\"".to_string()));
+                    out.push(':');
+                    if let Some(v) = map.get(*k) {
+                        write_canonical(v, out);
+                    }
+                }
+                out.push('}');
+            }
+        }
+    }
+    let mut out = String::new();
+    write_canonical(value, &mut out);
+    out
+}
+
+/// Proposal hash per RFC-0001 §7.2:
+/// `SHA256_lp(approval_id, message_id, tool, canonical_json(args), expires_at)`
+pub fn compute_proposal_hash(
+    approval_id: &str,
+    message_id: &str,
+    tool: &str,
+    args: &serde_json::Value,
+    expires_at: &str,
+) -> String {
+    let canon_args = canonical_json(args);
+    length_prefixed_sha256(&[
+        approval_id.as_bytes(),
+        message_id.as_bytes(),
+        tool.as_bytes(),
+        canon_args.as_bytes(),
+        expires_at.as_bytes(),
+    ])
+}
+
+/// Derive a per-render stateless CSRF token bound to `(scope, binding)` using the hub's keypair secret.
+/// Format: `<nonce>.<exp_unix>.<mac_hex>`
+pub fn derive_csrf_token(key: &KeyPair, scope: &str, binding: &str, ttl_secs: i64) -> String {
+    let mut nonce_bytes = [0u8; 16];
+    OsRng.fill_bytes(&mut nonce_bytes);
+    let nonce = hex::encode(nonce_bytes);
+    let exp = (Utc::now() + chrono::Duration::seconds(ttl_secs)).timestamp();
+    let exp_str = exp.to_string();
+    let secret = key.secret_bytes();
+    let mac = length_prefixed_sha256(&[
+        b"apo-csrf-v1",
+        &secret,
+        scope.as_bytes(),
+        binding.as_bytes(),
+        nonce.as_bytes(),
+        exp_str.as_bytes(),
+    ]);
+    format!("{}.{}.{}", nonce, exp_str, mac)
+}
+
+/// Verify a per-render CSRF token bound to `(scope, binding)`.
+pub fn verify_csrf_token(key: &KeyPair, scope: &str, binding: &str, token: &str) -> bool {
+    let mut parts = token.trim().split('.');
+    let Some(nonce) = parts.next() else {
+        return false;
+    };
+    let Some(exp_str) = parts.next() else {
+        return false;
+    };
+    let Some(provided_mac) = parts.next() else {
+        return false;
+    };
+    if parts.next().is_some() || nonce.is_empty() || provided_mac.is_empty() {
+        return false;
+    }
+    let Ok(exp) = exp_str.parse::<i64>() else {
+        return false;
+    };
+    if Utc::now().timestamp() > exp {
+        return false;
+    }
+    let secret = key.secret_bytes();
+    let expected_mac = length_prefixed_sha256(&[
+        b"apo-csrf-v1",
+        &secret,
+        scope.as_bytes(),
+        binding.as_bytes(),
+        nonce.as_bytes(),
+        exp_str.as_bytes(),
+    ]);
+    constant_time_eq(&expected_mac, provided_mac)
+}
+
+/// Strict HTML auto-escaping for zero-JS browser pages (`/reply/:token`, `/ui/approvals/:id`).
+pub fn html_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditCheckpoint {
     pub seq: i64,
@@ -211,6 +433,17 @@ impl AuditCheckpoint {
         }
         let preimage = Self::preimage(self.seq, &self.event_hash, &self.ts, &self.kid);
         verify_ed25519(trusted_public_hex, &preimage, &self.signature_hex)
+    }
+
+    /// Verify signature against a ring of pinned trusted hub keys `(kid, public_hex)` for dual-key rotation.
+    pub fn verify_pinned_keyring(&self, trusted_keys: &[(String, String)]) -> Result<bool> {
+        let matched = trusted_keys
+            .iter()
+            .find(|(kid, _)| kid == &self.kid);
+        let Some((_, trusted_pub)) = matched else {
+            return Ok(false);
+        };
+        self.verify_pinned(trusted_pub)
     }
 
     pub fn verify(&self) -> Result<bool> {

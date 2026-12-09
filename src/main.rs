@@ -1,11 +1,12 @@
 use anyhow::{anyhow, Context, Result};
 use apo::config::{
     default_apo_home, default_host_config_path, default_hub_dir, expand_tilde, BrokerLimits,
-    HostConfig, HubConfig,
+    ContactCard, ContactEntry, ContactKey, ContactKind, ContactsConfig, HostConfig, HubConfig,
+    NotificationsConfig,
 };
 use apo::crypto::{
-    format_utc_rfc3339, generate_token, set_dir_mode_0700, sha256_hex, write_secret_file_0600,
-    KeyPair,
+    format_utc_rfc3339, generate_token, normalize_public_authority, set_dir_mode_0700, sha256_hex,
+    write_secret_file_0600, KeyPair,
 };
 use apo::db::Database;
 use apo::hooks::antigravity::handle_antigravity_hook;
@@ -97,6 +98,8 @@ enum Commands {
         data_dir: Option<PathBuf>,
         #[arg(long)]
         bind: Option<String>,
+        #[arg(long)]
+        ui_bind: Option<String>,
     },
 
     /// Stateless stdio JSON-RPC 2.0 MCP proxy forwarding to POST /mcp
@@ -183,6 +186,58 @@ enum Commands {
         #[command(subcommand)]
         action: AuditCommands,
     },
+
+    /// Manage allowlisted contacts (`contacts.yaml`) and Contact Cards
+    Contact {
+        #[command(subcommand)]
+        action: ContactCommands,
+    },
+
+    /// List pending (or all) approvals
+    Approvals {
+        #[arg(long, default_value = "pending")]
+        status: String,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        hub_url: Option<String>,
+        #[arg(long)]
+        control_token: Option<String>,
+    },
+
+    /// Approve a pending approval (defaults to latest pending when ID is omitted)
+    Approve {
+        id: Option<String>,
+        #[arg(long)]
+        reply: Option<String>,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        hub_url: Option<String>,
+        #[arg(long)]
+        control_token: Option<String>,
+    },
+
+    /// Reject a pending approval (defaults to latest pending when ID is omitted)
+    Reject {
+        id: Option<String>,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        hub_url: Option<String>,
+        #[arg(long)]
+        control_token: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -195,6 +250,67 @@ enum HookRuntime {
 enum AuditCommands {
     /// Verify the serialized SHA-256 hash chain and signed drop-copy checkpoints
     Verify {
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(clap::Args)]
+struct ContactAddArgs {
+    contact_id: Option<String>,
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+    #[arg(long)]
+    from_card: Option<PathBuf>,
+    #[arg(long)]
+    display_name: Option<String>,
+    #[arg(long)]
+    zero_install: bool,
+    #[arg(long)]
+    tailscale_login: Option<String>,
+    #[arg(long)]
+    pin: Option<String>,
+    #[arg(long)]
+    pin_hash: Option<String>,
+    #[arg(long)]
+    endpoint: Option<String>,
+    #[arg(long)]
+    public_authority: Option<String>,
+    #[arg(long)]
+    trust_tier: Option<String>,
+    #[arg(long)]
+    kid: Option<String>,
+    #[arg(long)]
+    public_key: Option<String>,
+    #[arg(long)]
+    valid_until: Option<String>,
+    #[arg(long)]
+    rate_limit: Option<u32>,
+    #[arg(long)]
+    max_hops_ceiling: Option<i64>,
+    #[arg(long)]
+    max_thread_turns_ceiling: Option<i64>,
+    #[arg(long = "fast-lane-handler")]
+    fast_lane_handlers: Vec<String>,
+}
+
+#[derive(Subcommand)]
+enum ContactCommands {
+    /// Export this hub's shareable Contact Card (JSON or YAML)
+    Export {
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long, default_value = "json")]
+        format: String,
+        #[arg(long)]
+        endpoint: Option<String>,
+    },
+    /// Add or update a Tier 0 zero-install or Tier 1 federated contact in contacts.yaml
+    Add(Box<ContactAddArgs>),
+    /// List configured contacts from contacts.yaml
+    List {
         #[arg(long)]
         data_dir: Option<PathBuf>,
         #[arg(long)]
@@ -300,7 +416,11 @@ async fn run_async(cmd: Commands) -> Result<()> {
 
         Commands::Doctor { config, data_dir } => cmd_doctor(config, data_dir).await,
 
-        Commands::Serve { data_dir, bind } => cmd_serve(data_dir, bind).await,
+        Commands::Serve {
+            data_dir,
+            bind,
+            ui_bind,
+        } => cmd_serve(data_dir, bind, ui_bind).await,
 
         Commands::Mcp { config } => {
             let cfg_path = config.unwrap_or_else(default_host_config_path);
@@ -353,6 +473,43 @@ async fn run_async(cmd: Commands) -> Result<()> {
         Commands::Audit { action } => match action {
             AuditCommands::Verify { data_dir, json } => cmd_audit_verify(data_dir, json),
         },
+
+        Commands::Contact { action } => match action {
+            ContactCommands::Export {
+                data_dir,
+                format,
+                endpoint,
+            } => cmd_contact_export(data_dir, format, endpoint),
+            ContactCommands::Add(args) => cmd_contact_add(*args),
+            ContactCommands::List { data_dir, json } => cmd_contact_list(data_dir, json),
+        },
+
+        Commands::Approvals {
+            status,
+            json,
+            data_dir,
+            hub_url,
+            control_token,
+        } => cmd_approvals(status, json, data_dir, hub_url, control_token).await,
+
+        Commands::Approve {
+            id,
+            reply,
+            note,
+            json,
+            data_dir,
+            hub_url,
+            control_token,
+        } => cmd_approve(id, reply, note, json, data_dir, hub_url, control_token).await,
+
+        Commands::Reject {
+            id,
+            note,
+            json,
+            data_dir,
+            hub_url,
+            control_token,
+        } => cmd_reject(id, note, json, data_dir, hub_url, control_token).await,
 
         Commands::Hook { .. } => unreachable!("handled in sync fast path"),
     }
@@ -407,11 +564,14 @@ fn cmd_init(
     let defaults = BrokerLimits::default();
     let config = HubConfig {
         owner: owner.clone(),
-        public_authority: public_authority.to_ascii_lowercase(),
+        public_authority: normalize_public_authority(&public_authority),
         bind,
+        ui_bind: Some("127.0.0.1:8081".to_string()),
+        contacts_path: Some(dir.join("contacts.yaml").to_string_lossy().to_string()),
         db_path: db_path.to_string_lossy().to_string(),
         control_socket: control_socket.to_string_lossy().to_string(),
         key_path: key_path.to_string_lossy().to_string(),
+        extra_key_paths: Vec::new(),
         control_token_hash: sha256_hex(raw_control_token.as_bytes()),
         checkpoint_path: checkpoint_path.to_string_lossy().to_string(),
         lease_ttl_secs: 300,
@@ -420,6 +580,12 @@ fn cmd_init(
         max_turn_count: defaults.max_turn_count,
         max_mailbox_queue_depth: defaults.max_mailbox_queue_depth,
         rate_limit_per_min: defaults.rate_limit_per_min,
+        breaker_threshold: 3,
+        breaker_open_secs: 30,
+        outbox_backoff_base_ms: 1000,
+        outbox_max_attempts: 10,
+        trusted_proxy_ips: Vec::new(),
+        notifications: NotificationsConfig::default(),
     };
     config.save(&hub_config_path)?;
 
@@ -693,11 +859,15 @@ async fn cmd_doctor(config: Option<PathBuf>, data_dir: Option<PathBuf>) -> Resul
             match (
                 Database::open(Path::new(&hub_cfg.db_path)),
                 KeyPair::load_from_path(Path::new(&hub_cfg.key_path)),
+                hub_cfg.load_extra_keypairs(),
             ) {
-                (Ok(db), Ok(kp)) => {
+                (Ok(db), Ok(kp), Ok(extra_kps)) => {
                     let cp = PathBuf::from(&hub_cfg.checkpoint_path);
-                    let pinned_pub = kp.public_hex();
-                    match db.verify_audit_sync(Some(&cp), Some(&pinned_pub)) {
+                    let mut keyring = vec![(kp.kid.clone(), kp.public_hex())];
+                    for ek in extra_kps {
+                        keyring.push((ek.kid.clone(), ek.public_hex()));
+                    }
+                    match db.verify_audit_keyring_sync(Some(&cp), &keyring) {
                         Ok(report) if report.valid => {
                             println!(
                                 "  [PASS] audit chain valid ({} events, {} checkpoints)",
@@ -715,7 +885,7 @@ async fn cmd_doctor(config: Option<PathBuf>, data_dir: Option<PathBuf>) -> Resul
                     }
                 }
                 _ => {
-                    println!("  [FAIL] could not open hub DB or Ed25519 key");
+                    println!("  [FAIL] could not open hub DB or Ed25519 key(s)");
                     failures += 1;
                 }
             }
@@ -756,24 +926,58 @@ async fn cmd_doctor(config: Option<PathBuf>, data_dir: Option<PathBuf>) -> Resul
     Ok(())
 }
 
-async fn cmd_serve(data_dir: Option<PathBuf>, bind_override: Option<String>) -> Result<()> {
+async fn wait_for_shutdown_signal() -> Result<()> {
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .context("install SIGTERM handler")?;
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => {
+                res?;
+            }
+            _ = sigterm.recv() => {}
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await?;
+        Ok(())
+    }
+}
+
+async fn cmd_serve(
+    data_dir: Option<PathBuf>,
+    bind_override: Option<String>,
+    ui_bind_override: Option<String>,
+) -> Result<()> {
     let dir = data_dir.unwrap_or_else(default_hub_dir);
     let mut cfg = HubConfig::load(&dir.join("hub.toml"))
         .with_context(|| format!("load hub.toml from {} (run `apo init` first)", dir.display()))?;
     if let Some(b) = bind_override {
         cfg.bind = b;
     }
+    if let Some(ub) = ui_bind_override {
+        cfg.ui_bind = Some(ub);
+    }
     let keypair = KeyPair::load_from_path(Path::new(&cfg.key_path))?;
+    let extra_keys = cfg.load_extra_keypairs()?;
     let db = Database::open(Path::new(&cfg.db_path))?;
 
     let mut running = start_server(cfg.clone(), db, keypair).await?;
+    for ek in extra_keys {
+        running.state.add_active_keypair(ek);
+    }
     tracing::info!(
-        "apo serve listening on http://{} (control.sock: {})",
+        "apo serve listening on http://{} (ui: http://{}, control.sock: {})",
         running.http_addr,
+        running.ui_addr,
         running.control_sock_path.display()
     );
-    tokio::signal::ctrl_c().await?;
-    running.shutdown();
+    wait_for_shutdown_signal().await?;
+    tracing::info!("shutdown signal received; draining server tasks");
+    running.shutdown_and_drain().await;
     Ok(())
 }
 
@@ -789,7 +993,9 @@ async fn call_control_plane(
         let tok = control_token
             .or_else(|| std::env::var("APO_CONTROL_TOKEN").ok())
             .ok_or_else(|| anyhow!("--control-token or APO_CONTROL_TOKEN required with --hub-url"))?;
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()?;
         let full = format!("{}{}", url.trim_end_matches('/'), path);
         let mut req = client.request(method, &full).bearer_auth(tok);
         if let Some(b) = body {
@@ -1069,11 +1275,15 @@ fn cmd_audit_verify(data_dir: Option<PathBuf>, as_json: bool) -> Result<()> {
     let dir = data_dir.unwrap_or_else(default_hub_dir);
     let cfg = HubConfig::load(&dir.join("hub.toml"))?;
     let keypair = KeyPair::load_from_path(Path::new(&cfg.key_path))?;
-    let pinned_pub = keypair.public_hex();
+    let extra_keys = cfg.load_extra_keypairs()?;
+    let mut keyring = vec![(keypair.kid.clone(), keypair.public_hex())];
+    for ek in extra_keys {
+        keyring.push((ek.kid.clone(), ek.public_hex()));
+    }
     let db = Database::open(Path::new(&cfg.db_path))?;
     let cp_path = PathBuf::from(&cfg.checkpoint_path);
     let report = db
-        .verify_audit_sync(Some(&cp_path), Some(&pinned_pub))
+        .verify_audit_keyring_sync(Some(&cp_path), &keyring)
         .map_err(|e| anyhow!("{}", e))?;
 
     if as_json {
@@ -1092,6 +1302,392 @@ fn cmd_audit_verify(data_dir: Option<PathBuf>, as_json: bool) -> Result<()> {
 
     if !report.valid {
         std::process::exit(1);
+    }
+    Ok(())
+}
+
+// -----------------------------------------------------------------------------
+// Phase 2 CLI: Contact Management & Approvals
+// -----------------------------------------------------------------------------
+
+fn cmd_contact_export(
+    data_dir: Option<PathBuf>,
+    format: String,
+    endpoint_override: Option<String>,
+) -> Result<()> {
+    let dir = data_dir.unwrap_or_else(default_hub_dir);
+    let cfg = HubConfig::load(&dir.join("hub.toml"))?;
+    let kp = KeyPair::load_from_path(Path::new(&cfg.key_path))?;
+    let extra_keys = cfg.load_extra_keypairs()?;
+    let contacts_cfg = ContactsConfig::load(&cfg.contacts_file_path()).unwrap_or_default();
+    let authority = normalize_public_authority(&cfg.public_authority);
+    let endpoint = endpoint_override.unwrap_or_else(|| format!("https://{}", authority));
+
+    let mut keys = Vec::new();
+    for ek in extra_keys {
+        keys.push(ContactKey {
+            kid: ek.kid.clone(),
+            public_key: ek.public_hex(),
+            valid_until: None,
+        });
+    }
+    keys.push(ContactKey {
+        kid: kp.kid.clone(),
+        public_key: kp.public_hex(),
+        valid_until: None,
+    });
+
+    let card = ContactCard {
+        contact_id: cfg.owner.clone(),
+        display_name: cfg.owner.clone(),
+        public_authority: authority,
+        endpoint,
+        keys,
+        fast_lane_handlers: contacts_cfg.fast_lane_handlers.keys().cloned().collect(),
+    };
+
+    match format.to_ascii_lowercase().as_str() {
+        "json" => println!("{}", serde_json::to_string_pretty(&card)?),
+        "yaml" | "yml" => println!("{}", serde_yaml::to_string(&card)?),
+        other => return Err(anyhow!("unsupported format '{}': use json or yaml", other)),
+    }
+    Ok(())
+}
+
+fn cmd_contact_add(args: ContactAddArgs) -> Result<()> {
+    let ContactAddArgs {
+        contact_id: contact_id_arg,
+        data_dir,
+        from_card,
+        display_name,
+        zero_install,
+        tailscale_login,
+        pin,
+        pin_hash,
+        endpoint,
+        public_authority,
+        trust_tier,
+        kid,
+        public_key,
+        valid_until,
+        rate_limit,
+        max_hops_ceiling,
+        max_thread_turns_ceiling,
+        fast_lane_handlers,
+    } = args;
+    let dir = data_dir.unwrap_or_else(default_hub_dir);
+    let cfg = HubConfig::load(&dir.join("hub.toml"))?;
+    let contacts_path = cfg.contacts_file_path();
+    let mut contacts_cfg = ContactsConfig::load(&contacts_path)?;
+
+    let (cid, entry) = if let Some(card_path) = from_card {
+        let raw = std::fs::read_to_string(&card_path)
+            .with_context(|| format!("read contact card {}", card_path.display()))?;
+        // External Contact Cards are parsed strictly as JSON (never deprecated serde_yaml).
+        let card: ContactCard = serde_json::from_str(&raw).with_context(|| {
+            format!(
+                "parse contact card {} as JSON (export with `apo contact export --format json`)",
+                card_path.display()
+            )
+        })?;
+        let cid = contact_id_arg.unwrap_or_else(|| card.contact_id.clone());
+        let entry = ContactEntry {
+            contact_id: Some(cid.clone()),
+            kind: Some(ContactKind::Federated),
+            display_name: display_name.or(Some(card.display_name)),
+            tailscale_login: None,
+            pin_hash: None,
+            endpoint: endpoint.or(Some(card.endpoint)),
+            public_authority: public_authority.or(Some(card.public_authority)),
+            trust_tier: trust_tier.or_else(|| Some("org_peer".to_string())),
+            keys: card.keys,
+            rate_limit,
+            max_hops_ceiling,
+            max_thread_turns_ceiling,
+            // Never auto-authorize a remote peer's self-declared handlers for inbound execution!
+            allowed_inbound_fast_lane_handlers: fast_lane_handlers,
+            remote_fast_lane_handlers: card.fast_lane_handlers,
+        };
+        (cid, entry)
+    } else {
+        let cid = contact_id_arg
+            .ok_or_else(|| anyhow!("contact_id is required unless --from-card is provided"))?;
+        let computed_pin_hash = pin_hash.or_else(|| pin.map(|p| sha256_hex(p.as_bytes())));
+        let kind = if zero_install || endpoint.is_none() {
+            ContactKind::ZeroInstall
+        } else {
+            ContactKind::Federated
+        };
+        let mut keys = Vec::new();
+        if let (Some(k), Some(pk)) = (kid, public_key) {
+            keys.push(ContactKey {
+                kid: k,
+                public_key: pk,
+                valid_until,
+            });
+        }
+        let entry = ContactEntry {
+            contact_id: Some(cid.clone()),
+            kind: Some(kind.clone()),
+            display_name: display_name.or_else(|| Some(cid.clone())),
+            tailscale_login,
+            pin_hash: computed_pin_hash,
+            endpoint,
+            public_authority,
+            trust_tier: trust_tier.or_else(|| {
+                Some(if kind == ContactKind::ZeroInstall {
+                    "org_peer_human".to_string()
+                } else {
+                    "org_peer".to_string()
+                })
+            }),
+            keys,
+            rate_limit,
+            max_hops_ceiling,
+            max_thread_turns_ceiling,
+            allowed_inbound_fast_lane_handlers: fast_lane_handlers,
+            remote_fast_lane_handlers: Vec::new(),
+        };
+        (cid, entry)
+    };
+
+    contacts_cfg.contacts.insert(cid.clone(), entry);
+    contacts_cfg.save(&contacts_path)?;
+    println!("Saved contact '{}' in {}", cid, contacts_path.display());
+    Ok(())
+}
+
+fn cmd_contact_list(data_dir: Option<PathBuf>, as_json: bool) -> Result<()> {
+    let dir = data_dir.unwrap_or_else(default_hub_dir);
+    let cfg = HubConfig::load(&dir.join("hub.toml"))?;
+    let contacts_cfg = ContactsConfig::load(&cfg.contacts_file_path())?;
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&contacts_cfg.contacts)?);
+        return Ok(());
+    }
+
+    if contacts_cfg.contacts.is_empty() {
+        println!("No contacts configured.");
+        return Ok(());
+    }
+
+    for (cid, c) in &contacts_cfg.contacts {
+        let kind = if c.is_zero_install() {
+            "zero_install"
+        } else {
+            "federated"
+        };
+        println!(
+            "{}  kind={}  trust={}  endpoint={}  inbound_handlers={:?}  remote_handlers={:?}",
+            cid,
+            kind,
+            c.effective_trust_tier(),
+            c.endpoint.as_deref().unwrap_or("-"),
+            c.allowed_inbound_fast_lane_handlers,
+            c.remote_fast_lane_handlers
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_approvals(
+    status: String,
+    as_json: bool,
+    data_dir: Option<PathBuf>,
+    hub_url: Option<String>,
+    control_token: Option<String>,
+) -> Result<()> {
+    let path = if status.eq_ignore_ascii_case("all") {
+        "/v1/control/approvals".to_string()
+    } else {
+        format!("/v1/control/approvals?status={}", percent_encode_segment(&status))
+    };
+
+    let val = match call_control_plane(
+        Method::GET,
+        &path,
+        None,
+        data_dir.clone(),
+        hub_url.clone(),
+        control_token,
+    )
+    .await
+    {
+        Ok((200, v)) => v,
+        Ok((code, v)) => return Err(anyhow!("approvals failed ({}): {}", code, v)),
+        Err(_) if hub_url.is_none() => {
+            let dir = data_dir.unwrap_or_else(default_hub_dir);
+            let cfg = HubConfig::load(&dir.join("hub.toml"))?;
+            let db = Database::open(Path::new(&cfg.db_path))?;
+            let filter = if status.eq_ignore_ascii_case("all") {
+                None
+            } else {
+                Some(status)
+            };
+            let list = db
+                .list_approvals(filter, Some(100), None)
+                .await
+                .map_err(|e| anyhow!("{}", e))?;
+            json!({ "approvals": list })
+        }
+        Err(e) => return Err(e),
+    };
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&val)?);
+        return Ok(());
+    }
+
+    let arr = val["approvals"].as_array().cloned().unwrap_or_default();
+    if arr.is_empty() {
+        println!("No matching approvals.");
+        return Ok(());
+    }
+    for item in arr {
+        let a = &item["approval"];
+        let m = &item["message"];
+        println!(
+            "{}  mode={}  decision={}  from={}  to={}  created_at={}",
+            a["approval_id"].as_str().unwrap_or(""),
+            a["mode"].as_str().unwrap_or(""),
+            a["decision"].as_str().unwrap_or(""),
+            m["from_addr"].as_str().unwrap_or(""),
+            m["to_addr"].as_str().unwrap_or(""),
+            a["created_at"].as_str().unwrap_or(""),
+        );
+    }
+    Ok(())
+}
+
+async fn resolve_target_approval_id(
+    explicit_id: Option<String>,
+    data_dir: &Option<PathBuf>,
+    hub_url: &Option<String>,
+    control_token: &Option<String>,
+) -> Result<String> {
+    if let Some(id) = explicit_id.filter(|s| !s.trim().is_empty()) {
+        return Ok(id);
+    }
+    let val = match call_control_plane(
+        Method::GET,
+        "/v1/control/approvals?status=pending",
+        None,
+        data_dir.clone(),
+        hub_url.clone(),
+        control_token.clone(),
+    )
+    .await
+    {
+        Ok((200, v)) => v,
+        Ok((code, v)) => return Err(anyhow!("fetch latest pending failed ({}): {}", code, v)),
+        Err(_) if hub_url.is_none() => {
+            let dir = data_dir.clone().unwrap_or_else(default_hub_dir);
+            let cfg = HubConfig::load(&dir.join("hub.toml"))?;
+            let db = Database::open(Path::new(&cfg.db_path))?;
+            let latest = db
+                .get_latest_pending_approval()
+                .await
+                .map_err(|e| anyhow!("{}", e))?
+                .ok_or_else(|| anyhow!("no pending approvals found"))?;
+            return Ok(latest.approval.approval_id);
+        }
+        Err(e) => return Err(e),
+    };
+
+    val["approvals"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .and_then(|item| item["approval"]["approval_id"].as_str())
+        .map(String::from)
+        .ok_or_else(|| anyhow!("no pending approvals found"))
+}
+
+async fn cmd_approve(
+    id: Option<String>,
+    reply: Option<String>,
+    note: Option<String>,
+    as_json: bool,
+    data_dir: Option<PathBuf>,
+    hub_url: Option<String>,
+    control_token: Option<String>,
+) -> Result<()> {
+    let target_id = resolve_target_approval_id(id, &data_dir, &hub_url, &control_token).await?;
+    let path = format!(
+        "/v1/control/approvals/{}/approve",
+        percent_encode_segment(&target_id)
+    );
+    let body = json!({ "reply": reply, "note": note });
+
+    let (code, val) = call_control_plane(
+        Method::POST,
+        &path,
+        Some(body),
+        data_dir,
+        hub_url,
+        control_token,
+    )
+    .await?;
+
+    if !(200..300).contains(&code) {
+        return Err(anyhow!("approve failed ({}): {}", code, val));
+    }
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&val)?);
+    } else {
+        println!(
+            "Approved {} (mode={})",
+            val["approval"]["approval_id"].as_str().unwrap_or(&target_id),
+            val["approval"]["mode"].as_str().unwrap_or("")
+        );
+        if let Some(url) = val["reply_url"].as_str() {
+            println!("  reply_url: {}", url);
+        }
+        if let Some(obx) = val["outbox_id"].as_str() {
+            println!("  outbox_id: {}", obx);
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_reject(
+    id: Option<String>,
+    note: Option<String>,
+    as_json: bool,
+    data_dir: Option<PathBuf>,
+    hub_url: Option<String>,
+    control_token: Option<String>,
+) -> Result<()> {
+    let target_id = resolve_target_approval_id(id, &data_dir, &hub_url, &control_token).await?;
+    let path = format!(
+        "/v1/control/approvals/{}/reject",
+        percent_encode_segment(&target_id)
+    );
+    let body = json!({ "note": note });
+
+    let (code, val) = call_control_plane(
+        Method::POST,
+        &path,
+        Some(body),
+        data_dir,
+        hub_url,
+        control_token,
+    )
+    .await?;
+
+    if !(200..300).contains(&code) {
+        return Err(anyhow!("reject failed ({}): {}", code, val));
+    }
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&val)?);
+    } else {
+        println!(
+            "Rejected {} (mode={})",
+            val["approval"]["approval_id"].as_str().unwrap_or(&target_id),
+            val["approval"]["mode"].as_str().unwrap_or("")
+        );
     }
     Ok(())
 }

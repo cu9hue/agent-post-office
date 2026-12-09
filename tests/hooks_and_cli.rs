@@ -152,9 +152,12 @@ async fn claude_and_antigravity_hook_contracts_live() {
         owner: "alice".into(),
         public_authority: "post.alice.ts.net".into(),
         bind: "127.0.0.1:0".into(),
+        ui_bind: None,
+        contacts_path: None,
         db_path: db_path.to_string_lossy().into(),
         control_socket: ctrl_sock.to_string_lossy().into(),
         key_path: tmp.path().join("key.json").to_string_lossy().into(),
+        extra_key_paths: Vec::new(),
         control_token_hash: sha256_hex(ctrl_token.as_bytes()),
         checkpoint_path: tmp.path().join("cp.jsonl").to_string_lossy().into(),
         lease_ttl_secs: 300,
@@ -163,6 +166,12 @@ async fn claude_and_antigravity_hook_contracts_live() {
         max_turn_count: 30,
         max_mailbox_queue_depth: 100,
         rate_limit_per_min: 60,
+        breaker_threshold: 3,
+        breaker_open_secs: 30,
+        outbox_backoff_base_ms: 1000,
+        outbox_max_attempts: 10,
+        trusted_proxy_ips: Vec::new(),
+        notifications: Default::default(),
     };
 
     let db = Database::open(&db_path).unwrap();

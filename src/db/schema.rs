@@ -182,13 +182,15 @@ CREATE TABLE IF NOT EXISTS halts (
     halted_at           TEXT NOT NULL
 );
 
--- Operational indexes (7)
+-- Operational indexes
 CREATE INDEX IF NOT EXISTS idx_outbox_due          ON outbox(status, next_retry_at);
+CREATE INDEX IF NOT EXISTS idx_outbox_message_id   ON outbox(message_id);
 CREATE INDEX IF NOT EXISTS idx_messages_inbox      ON messages(to_addr, received_at);
 CREATE INDEX IF NOT EXISTS idx_msg_state_lease     ON message_state(state, lease_until);
 CREATE INDEX IF NOT EXISTS idx_msg_state_expires   ON message_state(state, expires_at);
 CREATE INDEX IF NOT EXISTS idx_stream_host_seq     ON stream_events(target_host_id, event_seq);
 CREATE INDEX IF NOT EXISTS idx_approvals_pending   ON approvals(decision, created_at);
+CREATE INDEX IF NOT EXISTS idx_approvals_message_id ON approvals(message_id);
 CREATE INDEX IF NOT EXISTS idx_nonces_expires      ON nonces(expires_at);
 
 -- Immutability / append-only triggers

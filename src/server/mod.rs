@@ -1,14 +1,20 @@
 pub mod control_client;
+pub mod federation;
 pub mod mcp_handler;
+pub mod outbox;
+pub mod tier0;
+pub mod ui;
 
-use crate::config::{expand_tilde, HubConfig};
+use crate::config::{expand_tilde, ContactsConfig, HubConfig};
 use crate::crypto::{constant_time_eq, set_dir_mode_0700, set_file_mode_0600, sha256_hex, KeyPair};
 use crate::db::models::{ApoError, Host, StreamEvent};
 use crate::db::Database;
+use crate::policy::sandbox::FastLaneSemaphores;
 use crate::policy::Tier;
 use crate::server::mcp_handler::{handle_mcp_rpc, JsonRpcRequest};
+use crate::server::ui::{execute_approval_approve, UiAuthStore};
 use anyhow::{Context, Result};
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -22,17 +28,18 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicI64, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, UnixListener};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Notify};
+use tokio_util::sync::CancellationToken;
 use tower::Service;
 
 /// Token-bucket rate limiter with automatic idle-bucket eviction when map exceeds 1024 entries (Item 6).
 pub struct AgentRateLimiter {
     capacity: f64,
-    refill_per_sec: f64,
-    buckets: Mutex<HashMap<String, (f64, Instant)>>,
+    buckets: Mutex<HashMap<String, (f64, Instant, f64)>>,
 }
 
 impl AgentRateLimiter {
@@ -40,25 +47,31 @@ impl AgentRateLimiter {
         let cap = per_minute.max(1) as f64;
         Self {
             capacity: cap,
-            refill_per_sec: cap / 60.0,
             buckets: Mutex::new(HashMap::new()),
         }
     }
 
     pub fn allow(&self, key: &str) -> bool {
+        self.allow_with_limit(key, self.capacity.round() as u32)
+    }
+
+    pub fn allow_with_limit(&self, key: &str, per_minute: u32) -> bool {
+        let cap = per_minute.max(1) as f64;
+        let refill = cap / 60.0;
         let mut map = self.buckets.lock().unwrap();
         let now = Instant::now();
         if map.len() > 1024 {
-            let cap = self.capacity;
-            let rate = self.refill_per_sec;
-            map.retain(|_, (tokens, last)| {
-                let refilled = (*tokens + now.duration_since(*last).as_secs_f64() * rate).min(cap);
-                refilled < cap
+            map.retain(|_, (tokens, last, entry_cap)| {
+                let entry_rate = *entry_cap / 60.0;
+                let refilled =
+                    (*tokens + now.duration_since(*last).as_secs_f64() * entry_rate).min(*entry_cap);
+                refilled < *entry_cap
             });
         }
-        let (tokens, last) = map.entry(key.to_string()).or_insert((self.capacity, now));
+        let (tokens, last, entry_cap) = map.entry(key.to_string()).or_insert((cap, now, cap));
+        *entry_cap = cap;
         let elapsed = now.duration_since(*last).as_secs_f64();
-        *tokens = (*tokens + elapsed * self.refill_per_sec).min(self.capacity);
+        *tokens = (*tokens + elapsed * refill).min(cap);
         *last = now;
         if *tokens >= 1.0 {
             *tokens -= 1.0;
@@ -73,19 +86,39 @@ impl AgentRateLimiter {
     }
 }
 
+pub const MAX_TIER0_PIN_FAILURES: u32 = 5;
+
 pub struct AppState {
     pub config: HubConfig,
     pub db: Database,
     pub keypair: KeyPair,
+    pub extra_keypairs: Mutex<Vec<KeyPair>>,
     pub events_tx: broadcast::Sender<StreamEvent>,
     pub rate_limiter: AgentRateLimiter,
     pub host_rate_limiter: AgentRateLimiter,
+    pub contact_rate_limiter: AgentRateLimiter,
+    pub fast_lane_semaphores: FastLaneSemaphores,
+    pub ui_auth: UiAuthStore,
+    pub ui_port: AtomicU16,
+    pub ui_addr: Mutex<Option<SocketAddr>>,
+    pub outbox_notify: Arc<Notify>,
+    pub webhook_http: reqwest::Client,
+    pub webhook_semaphore: Arc<tokio::sync::Semaphore>,
+    last_good_contacts: Mutex<ContactsConfig>,
+    global_halt_cancel: Mutex<CancellationToken>,
+    scoped_halt_cancels: Mutex<HashMap<String, CancellationToken>>,
+    tier0_pin_failures: Mutex<HashMap<String, u32>>,
+    peer_clock_offsets: Mutex<HashMap<String, i64>>,
+    breaker_threshold_val: AtomicI64,
+    breaker_open_secs_val: AtomicI64,
+    outbox_backoff_base_ms_val: AtomicI64,
+    outbox_max_attempts_val: AtomicI64,
 }
 
 #[derive(Clone)]
-struct PlaneState {
-    app: Arc<AppState>,
-    is_unix_control_sock: bool,
+pub(crate) struct PlaneState {
+    pub app: Arc<AppState>,
+    pub is_unix_control_sock: bool,
 }
 
 impl AppState {
@@ -95,14 +128,202 @@ impl AppState {
         db.attach_broadcaster(events_tx.clone());
         let rate_limiter = AgentRateLimiter::new(config.rate_limit_per_min);
         let host_rate_limiter = AgentRateLimiter::new(config.rate_limit_per_min.saturating_mul(2));
+        let contact_rate_limiter = AgentRateLimiter::new(config.rate_limit_per_min);
+        let webhook_http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        let breaker_threshold = config.breaker_threshold.max(1);
+        let breaker_open_secs = config.breaker_open_secs.max(1);
+        let outbox_backoff_base_ms = config.outbox_backoff_base_ms.max(20);
+        let outbox_max_attempts = config.outbox_max_attempts.max(1);
         Arc::new(Self {
             config,
             db,
             keypair,
+            extra_keypairs: Mutex::new(Vec::new()),
             events_tx,
             rate_limiter,
             host_rate_limiter,
+            contact_rate_limiter,
+            fast_lane_semaphores: FastLaneSemaphores::new(),
+            ui_auth: UiAuthStore::new(),
+            ui_port: AtomicU16::new(0),
+            ui_addr: Mutex::new(None),
+            outbox_notify: Arc::new(Notify::new()),
+            webhook_http,
+            webhook_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
+            last_good_contacts: Mutex::new(ContactsConfig::default()),
+            global_halt_cancel: Mutex::new(CancellationToken::new()),
+            scoped_halt_cancels: Mutex::new(HashMap::new()),
+            tier0_pin_failures: Mutex::new(HashMap::new()),
+            peer_clock_offsets: Mutex::new(HashMap::new()),
+            breaker_threshold_val: AtomicI64::new(breaker_threshold),
+            breaker_open_secs_val: AtomicI64::new(breaker_open_secs),
+            outbox_backoff_base_ms_val: AtomicI64::new(outbox_backoff_base_ms),
+            outbox_max_attempts_val: AtomicI64::new(outbox_max_attempts),
         })
+    }
+
+    /// Dynamically load `contacts.yaml` off the async executor so endpoint / key rotations take
+    /// effect immediately without blocking Tokio worker threads or dropping state on YAML typos.
+    pub async fn load_contacts(&self) -> ContactsConfig {
+        let path = self.config.contacts_file_path();
+        let path_for_io = path.clone();
+        match tokio::task::spawn_blocking(move || ContactsConfig::load(&path_for_io)).await {
+            Ok(Ok(cfg)) => {
+                if let Ok(mut guard) = self.last_good_contacts.lock() {
+                    *guard = cfg.clone();
+                }
+                cfg
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    "failed to load contacts config {}: {}; retaining last known good contacts",
+                    path.display(),
+                    err
+                );
+                self.last_good_contacts
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default()
+            }
+            Err(join_err) => {
+                tracing::warn!(
+                    "contacts config loader task panicked for {}: {}; retaining last known good contacts",
+                    path.display(),
+                    join_err
+                );
+                self.last_good_contacts
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default()
+            }
+        }
+    }
+
+    /// Return all currently active local Ed25519 keypairs (primary + any rotated keys).
+    pub fn active_keypairs(&self) -> Vec<KeyPair> {
+        let mut keys = vec![self.keypair.clone()];
+        if let Ok(extra) = self.extra_keypairs.lock() {
+            keys.extend(extra.iter().cloned());
+        }
+        keys
+    }
+
+    pub fn add_active_keypair(&self, kp: KeyPair) {
+        if let Ok(mut extra) = self.extra_keypairs.lock() {
+            if !extra.iter().any(|k| k.kid == kp.kid) && kp.kid != self.keypair.kid {
+                extra.push(kp);
+            }
+        }
+    }
+
+    pub fn wake_outbox(&self) {
+        self.outbox_notify.notify_one();
+    }
+
+    /// Obtain cancellation tokens for `(global, contact:<id>, agent:<id>)` scopes.
+    /// Must be captured BEFORE checking `halts` in SQLite to avoid check-then-act races.
+    pub fn halt_cancel_tokens(
+        &self,
+        contact_id: &str,
+        sender_agent_id: &str,
+    ) -> (CancellationToken, CancellationToken, CancellationToken) {
+        let global_tok = self.global_halt_cancel.lock().unwrap().clone();
+        let mut scoped = self.scoped_halt_cancels.lock().unwrap();
+        let contact_scope = format!("contact:{}", contact_id);
+        let agent_scope = format!("agent:{}", sender_agent_id);
+        let contact_tok = scoped.entry(contact_scope).or_default().clone();
+        let agent_tok = scoped.entry(agent_scope).or_default().clone();
+        (global_tok, contact_tok, agent_tok)
+    }
+
+    /// Cancel only in-flight outbound HTTP calls matching `scope` (`global` | `contact:<id>` | `agent:<id>`)
+    /// and rotate a fresh token for future sends.
+    pub fn trigger_halt_cancellation(&self, scope: &str) {
+        if scope == "global" {
+            let mut guard = self.global_halt_cancel.lock().unwrap();
+            guard.cancel();
+            *guard = CancellationToken::new();
+        } else {
+            let mut scoped = self.scoped_halt_cancels.lock().unwrap();
+            if let Some(tok) = scoped.get_mut(scope) {
+                tok.cancel();
+                *tok = CancellationToken::new();
+            }
+        }
+    }
+
+    pub fn is_tier0_pin_locked(&self, token_hash: &str) -> bool {
+        self.tier0_pin_failures
+            .lock()
+            .unwrap()
+            .get(token_hash)
+            .copied()
+            .unwrap_or(0)
+            >= MAX_TIER0_PIN_FAILURES
+    }
+
+    pub fn record_tier0_pin_failure(&self, token_hash: &str) -> u32 {
+        let mut map = self.tier0_pin_failures.lock().unwrap();
+        if map.len() > 4096 {
+            map.retain(|_, count| *count >= MAX_TIER0_PIN_FAILURES);
+        }
+        let count = map.entry(token_hash.to_string()).or_insert(0);
+        *count = count.saturating_add(1);
+        *count
+    }
+
+    pub fn clear_tier0_pin_failures(&self, token_hash: &str) {
+        self.tier0_pin_failures.lock().unwrap().remove(token_hash);
+    }
+
+    pub fn get_peer_clock_offset(&self, contact_id: &str) -> i64 {
+        self.peer_clock_offsets
+            .lock()
+            .unwrap()
+            .get(contact_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn set_peer_clock_offset(&self, contact_id: &str, offset_secs: i64) {
+        self.peer_clock_offsets
+            .lock()
+            .unwrap()
+            .insert(contact_id.to_string(), offset_secs);
+    }
+
+    pub fn breaker_threshold(&self) -> i64 {
+        self.breaker_threshold_val.load(Ordering::Relaxed)
+    }
+
+    pub fn breaker_open_secs(&self) -> i64 {
+        self.breaker_open_secs_val.load(Ordering::Relaxed)
+    }
+
+    pub fn outbox_backoff_base_ms(&self) -> i64 {
+        self.outbox_backoff_base_ms_val.load(Ordering::Relaxed)
+    }
+
+    pub fn outbox_max_attempts(&self) -> i64 {
+        self.outbox_max_attempts_val.load(Ordering::Relaxed)
+    }
+
+    pub fn configure_outbox_tuning(
+        &self,
+        breaker_threshold: i64,
+        breaker_open_secs: i64,
+        backoff_base_ms: i64,
+    ) {
+        self.breaker_threshold_val
+            .store(breaker_threshold.max(1), Ordering::Relaxed);
+        self.breaker_open_secs_val
+            .store(breaker_open_secs.max(1), Ordering::Relaxed);
+        self.outbox_backoff_base_ms_val
+            .store(backoff_base_ms.max(20), Ordering::Relaxed);
     }
 }
 
@@ -199,7 +420,8 @@ async fn require_control_auth(
     Ok(())
 }
 
-/// Build the combined HTTP router (Host Plane + Human Control Plane with strict Bearer auth).
+/// Build the combined HTTP router (Host Plane + Federation Plane + Tier 0 Reply Links + Human Control Plane).
+/// Note: Embedded Approval UI (`/ui/*`) is NEVER mounted here; it lives exclusively on the dedicated `127.0.0.1` listener.
 pub fn build_http_router(app: Arc<AppState>) -> Router {
     let plane = PlaneState {
         app,
@@ -207,6 +429,21 @@ pub fn build_http_router(app: Arc<AppState>) -> Router {
     };
     Router::new()
         .route("/healthz", get(healthz))
+        // Tier 0 Zero-Install Coworker Reply Links
+        .route(
+            "/reply/{token}",
+            get(tier0::get_reply_link).post(tier0::post_reply_link),
+        )
+        // Federation Plane (hard 64 KiB body limit before JSON parsing or crypto)
+        .route(
+            "/v1/federation/inbox",
+            post(federation::post_federation_inbox)
+                .layer(DefaultBodyLimit::max(federation::MAX_FEDERATION_BODY_BYTES)),
+        )
+        .route(
+            "/v1/federation/tasks/{remote_msg_id}",
+            get(federation::get_federation_task),
+        )
         // Host Plane
         .route("/mcp", post(post_mcp))
         .route("/v1/host/sessions/upsert", post(post_host_session_upsert))
@@ -223,6 +460,20 @@ pub fn build_http_router(app: Arc<AppState>) -> Router {
         .route("/v1/control/sessions", get(get_sessions))
         .route("/v1/control/audit/verify", get(get_audit_verify))
         .route("/v1/control/status", get(get_control_status))
+        .route("/v1/control/approvals", get(get_approvals))
+        .route(
+            "/v1/control/approvals/{id}/bootstrap-nonce",
+            post(post_approval_bootstrap_nonce),
+        )
+        .route(
+            "/v1/control/approvals/{id}/approve",
+            post(post_approval_approve),
+        )
+        .route(
+            "/v1/control/approvals/{id}/reject",
+            post(post_approval_reject),
+        )
+        .route("/v1/control/outbox", get(get_outbox))
         .with_state(plane)
 }
 
@@ -244,6 +495,20 @@ pub fn build_control_unix_router(app: Arc<AppState>) -> Router {
         .route("/v1/control/sessions", get(get_sessions))
         .route("/v1/control/audit/verify", get(get_audit_verify))
         .route("/v1/control/status", get(get_control_status))
+        .route("/v1/control/approvals", get(get_approvals))
+        .route(
+            "/v1/control/approvals/{id}/bootstrap-nonce",
+            post(post_approval_bootstrap_nonce),
+        )
+        .route(
+            "/v1/control/approvals/{id}/approve",
+            post(post_approval_approve),
+        )
+        .route(
+            "/v1/control/approvals/{id}/reject",
+            post(post_approval_reject),
+        )
+        .route("/v1/control/outbox", get(get_outbox))
         .with_state(plane)
 }
 
@@ -449,11 +714,14 @@ async fn post_halt(
     if body.scope.trim().is_empty() {
         return Err(ApiError(ApoError::BadRequest("scope is required".to_string())));
     }
+    let scope = body.scope.trim().to_string();
     let (halt, _ev) = plane
         .app
         .db
-        .set_halt(body.scope, body.reason, "human_operator".to_string())
+        .set_halt(scope.clone(), body.reason, "human_operator".to_string())
         .await?;
+    // Immediately cancel matching in-flight outbox HTTP requests via scoped CancellationToken
+    plane.app.trigger_halt_cancellation(&scope);
     Ok(Json(halt))
 }
 
@@ -468,6 +736,7 @@ async fn delete_halt(
         .db
         .remove_halt(scope.clone(), "human_operator".to_string())
         .await?;
+    plane.app.wake_outbox();
     Ok(Json(json!({ "scope": scope, "removed": removed })))
 }
 
@@ -558,11 +827,16 @@ async fn get_audit_verify(
 ) -> Result<impl IntoResponse, ApiError> {
     require_control_auth(&plane, &headers).await?;
     let cp_path = PathBuf::from(&plane.app.config.checkpoint_path);
-    let pinned_pub = plane.app.keypair.public_hex();
+    let keyring: Vec<(String, String)> = plane
+        .app
+        .active_keypairs()
+        .into_iter()
+        .map(|kp| (kp.kid.clone(), kp.public_hex()))
+        .collect();
     let report = plane
         .app
         .db
-        .verify_audit(Some(cp_path), Some(pinned_pub))
+        .verify_audit_keyring(Some(cp_path), keyring)
         .await?;
     Ok(Json(report))
 }
@@ -585,6 +859,122 @@ async fn get_control_status(
         "active_halts": halts,
         "min_retained_event_seq": min_retained,
     })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct StatusFilterQuery {
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    before: Option<String>,
+}
+
+async fn get_approvals(
+    State(plane): State<PlaneState>,
+    headers: HeaderMap,
+    Query(query): Query<StatusFilterQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    require_control_auth(&plane, &headers).await?;
+    let status = query.status.filter(|s| !s.trim().is_empty());
+    let before = query.before.filter(|s| !s.trim().is_empty());
+    let approvals = plane
+        .app
+        .db
+        .list_approvals(status, query.limit, before)
+        .await?;
+    Ok(Json(json!({ "approvals": approvals })))
+}
+
+async fn post_approval_bootstrap_nonce(
+    State(plane): State<PlaneState>,
+    headers: HeaderMap,
+    Path(approval_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    require_control_auth(&plane, &headers).await?;
+    let exists = plane.app.db.get_approval(approval_id.clone()).await?;
+    if exists.is_none() {
+        return Err(ApiError(ApoError::NotFound(format!(
+            "approval not found: {}",
+            approval_id
+        ))));
+    }
+    let (nonce, expires_at) = plane.app.ui_auth.mint_bootstrap_nonce(&approval_id);
+    let ui_addr = plane.app.ui_addr.lock().unwrap().unwrap_or_else(|| {
+        SocketAddr::from(([127, 0, 0, 1], plane.app.ui_port.load(Ordering::Relaxed)))
+    });
+    let auth_url = format!(
+        "http://{}:{}/ui/auth?nonce={}",
+        ui_addr.ip(),
+        ui_addr.port(),
+        nonce
+    );
+    Ok(Json(json!({
+        "approval_id": approval_id,
+        "nonce": nonce,
+        "expires_at": expires_at,
+        "auth_url": auth_url,
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ApprovalDecisionBody {
+    #[serde(default)]
+    reply: Option<String>,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+async fn post_approval_approve(
+    State(plane): State<PlaneState>,
+    headers: HeaderMap,
+    Path(approval_id): Path<String>,
+    body: Option<Json<ApprovalDecisionBody>>,
+) -> Result<impl IntoResponse, ApiError> {
+    require_control_auth(&plane, &headers).await?;
+    let payload = body.map(|b| b.0).unwrap_or_default();
+    let res = execute_approval_approve(
+        &plane.app,
+        approval_id,
+        "human_operator".to_string(),
+        payload.reply,
+        payload.note,
+    )
+    .await?;
+    Ok(Json(res))
+}
+
+async fn post_approval_reject(
+    State(plane): State<PlaneState>,
+    headers: HeaderMap,
+    Path(approval_id): Path<String>,
+    body: Option<Json<ApprovalDecisionBody>>,
+) -> Result<impl IntoResponse, ApiError> {
+    require_control_auth(&plane, &headers).await?;
+    let payload = body.map(|b| b.0).unwrap_or_default();
+    let apr = plane
+        .app
+        .db
+        .reject_pending_approval(approval_id, "human_operator".to_string(), payload.note)
+        .await?;
+    Ok(Json(json!({ "approval": apr })))
+}
+
+async fn get_outbox(
+    State(plane): State<PlaneState>,
+    headers: HeaderMap,
+    Query(query): Query<StatusFilterQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    require_control_auth(&plane, &headers).await?;
+    let status = query.status.filter(|s| !s.trim().is_empty());
+    let before = query.before.filter(|s| !s.trim().is_empty());
+    let items = plane
+        .app
+        .db
+        .list_outbox(status, query.limit, before)
+        .await?;
+    Ok(Json(json!({ "outbox": items })))
 }
 
 // -----------------------------------------------------------------------------
@@ -676,15 +1066,35 @@ fn async_stream_sse(
 
 pub struct RunningServer {
     pub http_addr: SocketAddr,
+    pub ui_addr: SocketAddr,
     pub control_sock_path: PathBuf,
     pub state: Arc<AppState>,
     shutdown_tx: Option<tokio::sync::watch::Sender<bool>>,
+    task_handles: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl RunningServer {
     pub fn shutdown(&mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(true);
+        }
+    }
+
+    /// Signal graceful shutdown and wait up to 10 seconds for spawned HTTP, UI, Unix control,
+    /// outbox, and sweeper tasks to drain cleanly before aborting stragglers.
+    pub async fn shutdown_and_drain(&mut self) {
+        self.shutdown();
+        let handles = std::mem::take(&mut self.task_handles);
+        let drain = async {
+            for h in handles {
+                let _ = h.await;
+            }
+        };
+        if tokio::time::timeout(Duration::from_secs(10), drain)
+            .await
+            .is_err()
+        {
+            tracing::warn!("timed out waiting for background server tasks to drain");
         }
     }
 }
@@ -700,7 +1110,11 @@ pub async fn start_server(
     db: Database,
     keypair: KeyPair,
 ) -> Result<RunningServer> {
+    let extra_keys = config.load_extra_keypairs()?;
     let state = AppState::new(config.clone(), db, keypair);
+    for ek in extra_keys {
+        state.add_active_keypair(ek);
+    }
     let http_router = build_http_router(state.clone());
     let unix_router = build_control_unix_router(state.clone());
 
@@ -708,6 +1122,16 @@ pub async fn start_server(
         .await
         .with_context(|| format!("bind HTTP listener on {}", config.bind))?;
     let http_addr = tcp_listener.local_addr()?;
+
+    // Dedicated loopback listener for Embedded Approval UI (`/ui/*`), isolated from Tailnet/federation!
+    let ui_bind_str = config.effective_ui_bind()?;
+    let ui_listener = TcpListener::bind(&ui_bind_str)
+        .await
+        .with_context(|| format!("bind isolated Approval UI listener on {}", ui_bind_str))?;
+    let ui_addr = ui_listener.local_addr()?;
+    state.ui_port.store(ui_addr.port(), Ordering::Relaxed);
+    *state.ui_addr.lock().unwrap() = Some(ui_addr);
+    let ui_router = ui::build_ui_router(state.clone(), ui_addr);
 
     let control_sock_path = expand_tilde(&config.control_socket);
     // Item 12: Enforce 0700 on parent dir BEFORE bind to eliminate bind-before-chmod race!
@@ -723,22 +1147,46 @@ pub async fn start_server(
     set_file_mode_0600(&control_sock_path)?;
 
     let (shutdown_tx, mut shutdown_rx_http) = tokio::sync::watch::channel(false);
+    let mut shutdown_rx_ui = shutdown_tx.subscribe();
     let mut shutdown_rx_unix = shutdown_tx.subscribe();
     let mut shutdown_rx_bg = shutdown_tx.subscribe();
+    let shutdown_rx_outbox = shutdown_tx.subscribe();
 
-    // HTTP server task
-    tokio::spawn(async move {
-        let server = axum::serve(tcp_listener, http_router).with_graceful_shutdown(async move {
+    let mut task_handles = Vec::new();
+
+    // HTTP server task (Host + Federation + Tier 0 + Control Plane) with ConnectInfo<SocketAddr>
+    task_handles.push(tokio::spawn(async move {
+        let server = axum::serve(
+            tcp_listener,
+            http_router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
             let _ = shutdown_rx_http.changed().await;
         });
         if let Err(e) = server.await {
             tracing::error!("HTTP server error: {}", e);
         }
-    });
+    }));
+
+    // Dedicated loopback Approval UI server task
+    task_handles.push(tokio::spawn(async move {
+        let server = axum::serve(ui_listener, ui_router).with_graceful_shutdown(async move {
+            let _ = shutdown_rx_ui.changed().await;
+        });
+        if let Err(e) = server.await {
+            tracing::error!("UI server error: {}", e);
+        }
+    }));
+
+    // Store-and-forward re-signed outbox dispatcher
+    task_handles.push(outbox::spawn_outbox_dispatcher(
+        state.clone(),
+        shutdown_rx_outbox,
+    ));
 
     // Unix control.sock server task (verifies peer_cred().uid() == geteuid() on every connection)
     let sock_for_cleanup = control_sock_path.clone();
-    tokio::spawn(async move {
+    task_handles.push(tokio::spawn(async move {
         let expected_uid = unsafe { libc::geteuid() };
         loop {
             tokio::select! {
@@ -787,33 +1235,51 @@ pub async fn start_server(
             }
         }
         let _ = std::fs::remove_file(&sock_for_cleanup);
-    });
+    }));
 
-    // Background expiry sweeper + expired-lease redelivery + signed audit checkpoint task
+    // Background expiry sweeper + expired-lease redelivery + expired approvals + signed audit checkpoint task
     let bg_state = state.clone();
-    tokio::spawn(async move {
+    task_handles.push(tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(30));
         loop {
             tokio::select! {
                 _ = shutdown_rx_bg.changed() => break,
                 _ = interval.tick() => {
-                    let _ = bg_state.db.expire_overdue_messages(bg_state.config.owner.clone()).await;
-                    let _ = bg_state.db.sweep_expired_leases(bg_state.config.owner.clone()).await;
+                    if let Err(e) = bg_state.db.expire_overdue_messages(bg_state.config.owner.clone()).await {
+                        tracing::warn!("expire_overdue_messages failed: {}", e);
+                    }
+                    if let Err(e) = bg_state.db.sweep_expired_leases(bg_state.config.owner.clone()).await {
+                        tracing::warn!("sweep_expired_leases failed: {}", e);
+                    }
+                    if let Err(e) = bg_state.db.sweep_expired_approvals().await {
+                        tracing::warn!("sweep_expired_approvals failed: {}", e);
+                    }
+                    if let Err(e) = bg_state.db.prune_expired_nonces().await {
+                        tracing::warn!("prune_expired_nonces failed: {}", e);
+                    }
                     let db = bg_state.db.clone();
                     let key = bg_state.keypair.clone();
                     let cp_path = PathBuf::from(&bg_state.config.checkpoint_path);
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let _ = db.write_checkpoint_sync(&key, &cp_path);
-                    }).await;
+                    match tokio::task::spawn_blocking(move || {
+                        db.write_checkpoint_sync(&key, &cp_path)
+                    })
+                    .await
+                    {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => tracing::warn!("write_checkpoint_sync failed: {}", e),
+                        Err(e) => tracing::warn!("checkpoint task join failed: {}", e),
+                    }
                 }
             }
         }
-    });
+    }));
 
     Ok(RunningServer {
         http_addr,
+        ui_addr,
         control_sock_path,
         state,
         shutdown_tx: Some(shutdown_tx),
+        task_handles,
     })
 }

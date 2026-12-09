@@ -1,5 +1,7 @@
-use crate::db::models::{ApoError, Host};
-use crate::policy::{frame_untrusted_message, Tier};
+use crate::crypto::normalize_public_authority;
+use crate::db::models::{ApoError, ContactPeerInfo, Host};
+use crate::policy::{frame_untrusted_message, parse_address, Tier};
+use crate::server::ui::dispatch_approval_webhook;
 use crate::server::AppState;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -94,17 +96,19 @@ pub fn mcp_tools_schema() -> Value {
             },
             {
                 "name": "send_message",
-                "description": "Send a message to another agent on your APO hub.",
+                "description": "Send a message to another agent on your APO hub or an allowlisted contact.",
                 "inputSchema": {
                     "type": "object",
-                    "required": ["to", "body"],
+                    "required": ["to"],
                     "properties": {
                         "agent_id": { "type": "string" },
                         "session_secret": { "type": "string" },
-                        "to": { "type": "string", "description": "Target agent_id or agent_id@owner" },
+                        "to": { "type": "string", "description": "Target agent_id, contact_id, or alias@contact_id" },
                         "body": { "type": "string" },
                         "subject": { "type": "string" },
                         "kind": { "type": "string", "default": "message" },
+                        "handler_name": { "type": "string", "description": "Optional Fast Lane handler name on a federated contact" },
+                        "structured_params": { "type": "object", "description": "Typed JSON parameters for a Fast Lane handler" },
                         "thread_id": { "type": "string" },
                         "client_msg_id": { "type": "string", "description": "Idempotency key to prevent duplicate sends" },
                         "ttl_seconds": { "type": "integer" },
@@ -297,15 +301,43 @@ async fn handle_tool_call(
                 Ok(t) => t,
                 Err(e) => return JsonRpcResponse::from_apo_error(id, e),
             };
+            let can_send_external = caller_tier.can_send_external_by_default() && !session.tainted;
+            let contacts_cfg = state.load_contacts().await;
+            let mut allowed_contacts = Vec::new();
+            for (cid, entry) in contacts_cfg.contacts {
+                if entry.is_zero_install() {
+                    allowed_contacts.push(ContactPeerInfo {
+                        contact_id: cid.clone(),
+                        display_name: entry.display_name.clone().unwrap_or_else(|| cid.clone()),
+                        kind: "zero_install".to_string(),
+                        trust_tier: entry.effective_trust_tier().to_string(),
+                        requires_approval: !can_send_external,
+                        remote_fast_lane_handlers: Vec::new(),
+                    });
+                } else if can_send_external {
+                    allowed_contacts.push(ContactPeerInfo {
+                        contact_id: cid.clone(),
+                        display_name: entry.display_name.clone().unwrap_or_else(|| cid.clone()),
+                        kind: "federated".to_string(),
+                        trust_tier: entry.effective_trust_tier().to_string(),
+                        requires_approval: false,
+                        remote_fast_lane_handlers: entry.remote_fast_lane_handlers.clone(),
+                    });
+                }
+            }
             match state.db.list_active_peers(owner, caller_tier, 30).await {
                 Ok(peers) => {
+                    let payload = json!({
+                        "peers": peers,
+                        "contacts": allowed_contacts,
+                    });
                     let text =
-                        serde_json::to_string_pretty(&peers).unwrap_or_else(|_| "[]".to_string());
+                        serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
                     JsonRpcResponse::ok(
                         id,
                         json!({
                             "content": [{ "type": "text", "text": text }],
-                            "structuredContent": { "peers": peers },
+                            "structuredContent": payload,
                             "isError": false
                         }),
                     )
@@ -329,15 +361,18 @@ async fn handle_tool_call(
             let Some(to) = args.get("to").and_then(|v| v.as_str()) else {
                 return JsonRpcResponse::err(id, -32602, "missing required parameter 'to'", None);
             };
-            let Some(body) = args.get("body").and_then(|v| v.as_str()) else {
-                return JsonRpcResponse::err(id, -32602, "missing required parameter 'body'", None);
-            };
+            let body_opt = args.get("body").and_then(|v| v.as_str()).map(String::from);
             let subject = args.get("subject").and_then(|v| v.as_str()).map(String::from);
             let kind = args
                 .get("kind")
                 .and_then(|v| v.as_str())
                 .unwrap_or("message")
                 .to_string();
+            let handler_name = args
+                .get("handler_name")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(String::from);
             let thread_id = args
                 .get("thread_id")
                 .and_then(|v| v.as_str())
@@ -349,13 +384,171 @@ async fn handle_tool_call(
                 .filter(|s| !s.is_empty())
                 .map(String::from);
             let structured_json = args
-                .get("structured_json")
-                .and_then(|v| v.as_str())
-                .map(String::from);
+                .get("structured_params")
+                .filter(|v| !v.is_null())
+                .and_then(|v| serde_json::to_string(v).ok())
+                .or_else(|| {
+                    args.get("structured_json")
+                        .and_then(|v| v.as_str())
+                        .map(String::from)
+                });
             let ttl_secs = args
                 .get("ttl_seconds")
                 .and_then(|v| v.as_i64())
                 .unwrap_or(state.config.default_msg_ttl_secs);
+
+            // Check if `to` matches an allowlisted contact in contacts.yaml
+            let contacts_cfg = state.load_contacts().await;
+            let matched_contact = if to.contains('@') {
+                parse_address(to, &owner).ok().and_then(|(alias, target_owner)| {
+                    if target_owner != owner {
+                        contacts_cfg
+                            .contacts
+                            .get(&target_owner)
+                            .cloned()
+                            .map(|c| (target_owner, alias, c))
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                contacts_cfg
+                    .contacts
+                    .get(to.trim())
+                    .cloned()
+                    .map(|c| (to.trim().to_string(), "inbox".to_string(), c))
+            };
+
+            if let Some((contact_id, to_alias, contact_entry)) = matched_contact {
+                if contact_entry.is_zero_install() {
+                    let Some(body) = body_opt else {
+                        return JsonRpcResponse::err(
+                            id,
+                            -32602,
+                            "missing required parameter 'body'",
+                            None,
+                        );
+                    };
+                    match state
+                        .db
+                        .send_tier0_message(
+                            owner,
+                            session,
+                            authed_host,
+                            contact_id,
+                            body,
+                            subject,
+                            thread_id,
+                            client_msg_id,
+                            ttl_secs,
+                            state.config.limits(),
+                        )
+                        .await
+                    {
+                        Ok(res) => {
+                            if let Some(ref apr) = res.approval {
+                                dispatch_approval_webhook(&state, apr, &res.message);
+                            }
+                            let reply_url = res.reply_token.as_ref().map(|tok| {
+                                format!(
+                                    "https://{}/reply/{}",
+                                    normalize_public_authority(&state.config.public_authority),
+                                    tok
+                                )
+                            });
+                            let structured = json!({
+                                "message_id": res.message.id,
+                                "thread_id": res.message.thread_id,
+                                "thread_seq": res.message.thread_seq,
+                                "trace_id": res.message.trace_id,
+                                "state": res.state.state,
+                                "lane": "zero_install",
+                                "approval_id": res.approval.as_ref().map(|a| a.approval_id.clone()),
+                                "reply_token": res.reply_token,
+                                "reply_url": reply_url,
+                                "was_duplicate": res.was_duplicate,
+                                "committed_event_seq": res.committed_event_seq,
+                            });
+                            return JsonRpcResponse::ok(
+                                id,
+                                json!({
+                                    "content": [{ "type": "text", "text": structured.to_string() }],
+                                    "structuredContent": structured,
+                                    "_meta": { "committed_event_seq": res.committed_event_seq },
+                                    "isError": false
+                                }),
+                            );
+                        }
+                        Err(e) => return JsonRpcResponse::from_apo_error(id, e),
+                    }
+                } else {
+                    if handler_name.is_none() && body_opt.is_none() {
+                        return JsonRpcResponse::err(
+                            id,
+                            -32602,
+                            "missing required parameter 'body' (required unless handler_name is set)",
+                            None,
+                        );
+                    }
+                    let effective_kind = if handler_name.is_some() && kind == "message" {
+                        "fast_lane_request".to_string()
+                    } else {
+                        kind
+                    };
+                    match state
+                        .db
+                        .send_outbound_federated(
+                            owner,
+                            session,
+                            authed_host,
+                            contact_id,
+                            to_alias,
+                            contact_entry,
+                            body_opt,
+                            subject,
+                            effective_kind,
+                            handler_name,
+                            structured_json,
+                            thread_id,
+                            client_msg_id,
+                            ttl_secs,
+                            state.config.limits(),
+                        )
+                        .await
+                    {
+                        Ok(res) => {
+                            if res.outbox_id.is_some() {
+                                state.wake_outbox();
+                            }
+                            let structured = json!({
+                                "message_id": res.message.id,
+                                "thread_id": res.message.thread_id,
+                                "thread_seq": res.message.thread_seq,
+                                "trace_id": res.message.trace_id,
+                                "state": res.state.state,
+                                "lane": res.message.lane,
+                                "outbox_id": res.outbox_id,
+                                "was_duplicate": res.was_duplicate,
+                                "committed_event_seq": res.committed_event_seq,
+                            });
+                            return JsonRpcResponse::ok(
+                                id,
+                                json!({
+                                    "content": [{ "type": "text", "text": structured.to_string() }],
+                                    "structuredContent": structured,
+                                    "_meta": { "committed_event_seq": res.committed_event_seq },
+                                    "isError": false
+                                }),
+                            );
+                        }
+                        Err(e) => return JsonRpcResponse::from_apo_error(id, e),
+                    }
+                }
+            }
+
+            let Some(body) = body_opt else {
+                return JsonRpcResponse::err(id, -32602, "missing required parameter 'body'", None);
+            };
 
             match state
                 .db
@@ -364,7 +557,7 @@ async fn handle_tool_call(
                     session,
                     authed_host,
                     to.to_string(),
-                    body.to_string(),
+                    body,
                     subject,
                     kind,
                     thread_id,
@@ -555,6 +748,63 @@ async fn handle_tool_call(
                 .get("ttl_seconds")
                 .and_then(|v| v.as_i64())
                 .unwrap_or(state.config.default_msg_ttl_secs);
+
+            // If replying to an inbound federated message on a tainted thread, route through
+            // mandatory human `reply_release` approval (RFC-0001 §7.2).
+            if let Ok(Some(trace)) = state.db.get_trace(in_reply_to.to_string()).await {
+                if trace.message.origin_owner != owner && trace.message.lane != "zero_install" {
+                    let contacts_cfg = state.load_contacts().await;
+                    if contacts_cfg
+                        .contacts
+                        .get(&trace.message.origin_owner)
+                        .is_some_and(|c| c.is_federated())
+                    {
+                        match state
+                            .db
+                            .queue_federated_reply_release(
+                                owner,
+                                session,
+                                in_reply_to.to_string(),
+                                trace.message.origin_owner,
+                                body.to_string(),
+                                client_msg_id,
+                                fence_token,
+                                ttl_secs,
+                                state.config.limits(),
+                            )
+                            .await
+                        {
+                            Ok(res) => {
+                                if let Some(ref apr) = res.approval {
+                                    dispatch_approval_webhook(&state, apr, &res.message);
+                                }
+                                let structured = json!({
+                                    "message_id": res.message.id,
+                                    "in_reply_to": res.message.in_reply_to,
+                                    "thread_id": res.message.thread_id,
+                                    "thread_seq": res.message.thread_seq,
+                                    "trace_id": res.message.trace_id,
+                                    "state": res.state.state,
+                                    "approval_id": res.approval.as_ref().map(|a| a.approval_id.clone()),
+                                    "tainted": res.message.tainted,
+                                    "was_duplicate": res.was_duplicate,
+                                    "committed_event_seq": res.committed_event_seq,
+                                });
+                                return JsonRpcResponse::ok(
+                                    id,
+                                    json!({
+                                        "content": [{ "type": "text", "text": structured.to_string() }],
+                                        "structuredContent": structured,
+                                        "_meta": { "committed_event_seq": res.committed_event_seq },
+                                        "isError": false
+                                    }),
+                                );
+                            }
+                            Err(e) => return JsonRpcResponse::from_apo_error(id, e),
+                        }
+                    }
+                }
+            }
 
             match state
                 .db

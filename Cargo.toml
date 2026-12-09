@@ -2,7 +2,7 @@
 name = "apo"
 version = "0.1.0"
 edition = "2021"
-description = "Agent Post Office (APO) - Phase 1 intra-user multi-box agent hub"
+description = "Agent Post Office (APO) - Intra-user hub, Tier 0 coworker links, and Two-Lane federated nodes"
 
 [[bin]]
 name = "apo"
@@ -10,7 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
-axum = { version = "0.8", features = ["json", "query", "tokio", "http1"] }
+axum = { version = "0.8", features = ["json", "query", "form", "tokio", "http1"] }
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
@@ -20,24 +20,29 @@ futures-util = "0.3"
 hex = "0.4"
 http = "1"
 http-body-util = "0.1"
+httpdate = "1"
 hyper = { version = "1", features = ["client", "server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "http1", "service"] }
+jsonschema = { version = "0.26", default-features = false }
 libc = "0.2"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_yaml = "0.9"
 sha2 = "0.10"
 subtle = "2"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 toml = "0.8"
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ulid = "1"
+url = "2"
 
 [dev-dependencies]
 tempfile = "3"

@@ -67,17 +67,19 @@ fn schema_has_all_16_tables_7_indexes_and_wal_mode() {
 
     let expected_indexes = [
         "idx_outbox_due",
+        "idx_outbox_message_id",
         "idx_messages_inbox",
         "idx_msg_state_lease",
         "idx_msg_state_expires",
         "idx_stream_host_seq",
         "idx_approvals_pending",
+        "idx_approvals_message_id",
         "idx_nonces_expires",
     ];
     for idx in expected_indexes {
         assert!(indexes.contains(&idx.to_string()), "missing index: {}", idx);
     }
-    assert_eq!(indexes.len(), 7);
+    assert_eq!(indexes.len(), 9);
 }
 
 #[tokio::test]
