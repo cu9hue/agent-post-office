@@ -1,0 +1,951 @@
+use anyhow::{anyhow, Context, Result};
+use apo::config::{
+    default_apo_home, default_host_config_path, default_hub_dir, expand_tilde, HostConfig,
+    HubConfig,
+};
+use apo::crypto::{generate_token, set_dir_mode_0700, set_file_mode_0600, sha256_hex, KeyPair};
+use apo::db::Database;
+use apo::hooks::antigravity::handle_antigravity_hook;
+use apo::hooks::claude::handle_claude_hook;
+use apo::policy::Tier;
+use apo::server::control_client::{unix_control_request, unix_control_sse};
+use apo::server::start_server;
+use apo::watch::client::watch_ping;
+use apo::watch::install::{run_install, InstallOptions};
+use apo::watch::notify::notifier_app_dir;
+use apo::watch::start_watch;
+use chrono::{Duration, Utc};
+use clap::{Parser, Subcommand, ValueEnum};
+use futures_util::StreamExt;
+use http::Method;
+use serde_json::{json, Value};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(Parser)]
+#[command(
+    name = "apo",
+    version,
+    about = "Agent Post Office (APO) - Phase 1 Intra-User Hub & Host Runtime"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Initialize a new APO hub (SQLite WAL DB, Ed25519 keypair, Control Plane token)
+    Init {
+        #[arg(long)]
+        owner: String,
+        #[arg(long)]
+        public_authority: String,
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        bind: String,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+
+    /// Mint a host-scoped enrollment token for a machine
+    Enroll {
+        #[arg(long)]
+        machine: String,
+        #[arg(long, default_value = "untrusted_dev")]
+        tier: String,
+        #[arg(long)]
+        expires_days: Option<i64>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+
+    /// Install host config, watch service, Claude/Antigravity hooks, and macOS notifier
+    Install {
+        #[arg(long)]
+        hub: String,
+        #[arg(long)]
+        token: String,
+        #[arg(long)]
+        public_authority: Option<String>,
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        #[arg(long)]
+        skip_service: bool,
+        #[arg(long)]
+        skip_hooks: bool,
+        #[arg(long)]
+        skip_notifier: bool,
+        #[arg(long)]
+        skip_doctor: bool,
+    },
+
+    /// Diagnose hub, host config, watch.sock, permissions, hooks, and notifier
+    Doctor {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+
+    /// Run the APO Hub HTTP + control.sock daemon
+    Serve {
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        bind: Option<String>,
+    },
+
+    /// Stateless stdio JSON-RPC 2.0 MCP proxy forwarding to POST /mcp
+    Mcp {
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+
+    /// Run the local host watch daemon (/v1/host/events SSE + NDJSON watch.sock)
+    Watch {
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+
+    /// Fail-open sub-5ms runtime hook adapter for Claude Code or Antigravity
+    Hook {
+        #[arg(value_enum)]
+        runtime: HookRuntime,
+        /// Optional explicit hook event (SessionStart | PreToolUse | Stop)
+        event: Option<String>,
+        #[arg(long)]
+        watch_socket: Option<PathBuf>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+
+    /// Persist a kill-switch halt (global | contact:<id> | agent:<id>)
+    Halt {
+        #[arg(long, default_value = "global")]
+        scope: String,
+        #[arg(long, default_value = "operator halt")]
+        reason: String,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        hub_url: Option<String>,
+        #[arg(long)]
+        control_token: Option<String>,
+    },
+
+    /// Remove a persisted kill-switch halt
+    Resume {
+        #[arg(long, default_value = "global")]
+        scope: String,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        hub_url: Option<String>,
+        #[arg(long)]
+        control_token: Option<String>,
+    },
+
+    /// Print full end-to-end timeline for a message ID
+    Trace {
+        msg_id: String,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        hub_url: Option<String>,
+        #[arg(long)]
+        control_token: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Tail live SSE events from the Control Plane or Host Plane
+    Tail {
+        #[arg(long)]
+        host: bool,
+        #[arg(long)]
+        last_event_id: Option<i64>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        hub_url: Option<String>,
+        #[arg(long)]
+        control_token: Option<String>,
+    },
+
+    /// Audit log commands
+    Audit {
+        #[command(subcommand)]
+        action: AuditCommands,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum HookRuntime {
+    Claude,
+    Antigravity,
+}
+
+#[derive(Subcommand)]
+enum AuditCommands {
+    /// Verify the serialized SHA-256 hash chain and signed drop-copy checkpoints
+    Verify {
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn main() {
+    let cli = Cli::parse();
+
+    // Fast synchronous path for `apo hook`: zero tokio startup overhead, strictly fail-open (<5ms).
+    if let Commands::Hook {
+        runtime,
+        event,
+        watch_socket,
+        config,
+    } = cli.command
+    {
+        run_hook_fast(runtime, event.as_deref(), watch_socket, config);
+        return;
+    }
+
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("apo=info")),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("build tokio runtime");
+
+    if let Err(err) = rt.block_on(run_async(cli.command)) {
+        eprintln!("error: {:#}", err);
+        std::process::exit(1);
+    }
+}
+
+fn run_hook_fast(
+    runtime: HookRuntime,
+    event: Option<&str>,
+    watch_socket: Option<PathBuf>,
+    config: Option<PathBuf>,
+) {
+    let mut stdin_buf = String::new();
+    let _ = std::io::stdin().read_to_string(&mut stdin_buf);
+
+    let sock_path = watch_socket.unwrap_or_else(|| {
+        let cfg_path = config.unwrap_or_else(default_host_config_path);
+        HostConfig::load(&cfg_path)
+            .map(|c| c.watch_socket_path())
+            .unwrap_or_else(|_| default_apo_home().join("watch.sock"))
+    });
+
+    let output = match runtime {
+        HookRuntime::Claude => handle_claude_hook(&sock_path, event, &stdin_buf),
+        HookRuntime::Antigravity => handle_antigravity_hook(&sock_path, event, &stdin_buf),
+    };
+
+    // Always exit 0 with valid JSON (fail-open invariant).
+    println!("{}", output);
+}
+
+async fn run_async(cmd: Commands) -> Result<()> {
+    match cmd {
+        Commands::Init {
+            owner,
+            public_authority,
+            bind,
+            data_dir,
+        } => cmd_init(owner, public_authority, bind, data_dir),
+
+        Commands::Enroll {
+            machine,
+            tier,
+            expires_days,
+            data_dir,
+        } => cmd_enroll(machine, tier, expires_days, data_dir),
+
+        Commands::Install {
+            hub,
+            token,
+            public_authority,
+            config_dir,
+            skip_service,
+            skip_hooks,
+            skip_notifier,
+            skip_doctor,
+        } => cmd_install(
+            hub,
+            token,
+            public_authority,
+            config_dir,
+            skip_service,
+            skip_hooks,
+            skip_notifier,
+            skip_doctor,
+        )
+        .await,
+
+        Commands::Doctor { config, data_dir } => cmd_doctor(config, data_dir).await,
+
+        Commands::Serve { data_dir, bind } => cmd_serve(data_dir, bind).await,
+
+        Commands::Mcp { config } => {
+            let cfg_path = config.unwrap_or_else(default_host_config_path);
+            let cfg = HostConfig::load(&cfg_path)?;
+            apo::mcp::run_stdio_proxy(&cfg, tokio::io::stdin(), tokio::io::stdout()).await
+        }
+
+        Commands::Watch { config } => {
+            let cfg_path = config.unwrap_or_else(default_host_config_path);
+            let cfg = HostConfig::load(&cfg_path)?;
+            let mut running = start_watch(cfg).await?;
+            tracing::info!("apo watch listening on {}", running.sock_path.display());
+            tokio::signal::ctrl_c().await?;
+            running.shutdown();
+            Ok(())
+        }
+
+        Commands::Halt {
+            scope,
+            reason,
+            data_dir,
+            hub_url,
+            control_token,
+        } => cmd_halt(scope, reason, data_dir, hub_url, control_token).await,
+
+        Commands::Resume {
+            scope,
+            data_dir,
+            hub_url,
+            control_token,
+        } => cmd_resume(scope, data_dir, hub_url, control_token).await,
+
+        Commands::Trace {
+            msg_id,
+            data_dir,
+            hub_url,
+            control_token,
+            json,
+        } => cmd_trace(msg_id, data_dir, hub_url, control_token, json).await,
+
+        Commands::Tail {
+            host,
+            last_event_id,
+            data_dir,
+            config,
+            hub_url,
+            control_token,
+        } => cmd_tail(host, last_event_id, data_dir, config, hub_url, control_token).await,
+
+        Commands::Audit { action } => match action {
+            AuditCommands::Verify { data_dir, json } => cmd_audit_verify(data_dir, json),
+        },
+
+        Commands::Hook { .. } => unreachable!("handled in sync fast path"),
+    }
+}
+
+fn cmd_init(
+    owner: String,
+    public_authority: String,
+    bind: String,
+    data_dir: Option<PathBuf>,
+) -> Result<()> {
+    let dir = data_dir.unwrap_or_else(default_hub_dir);
+    std::fs::create_dir_all(&dir)?;
+    set_dir_mode_0700(&dir)?;
+
+    let db_path = dir.join("apo.db");
+    let key_path = dir.join("ed25519.key.json");
+    let control_token_path = dir.join("control.token");
+    let control_socket = dir.join("control.sock");
+    let checkpoint_path = dir.join("audit-checkpoints.jsonl");
+    let hub_config_path = dir.join("hub.toml");
+
+    let keypair = if key_path.exists() {
+        KeyPair::load_from_path(&key_path)?
+    } else {
+        let kp = KeyPair::generate();
+        kp.save_to_path(&key_path)?;
+        kp
+    };
+
+    let raw_control_token = if control_token_path.exists() {
+        std::fs::read_to_string(&control_token_path)?.trim().to_string()
+    } else {
+        let tok = generate_token("apo_ctrl");
+        std::fs::write(&control_token_path, format!("{}\n", tok))?;
+        set_file_mode_0600(&control_token_path)?;
+        tok
+    };
+
+    let config = HubConfig {
+        owner: owner.clone(),
+        public_authority: public_authority.to_ascii_lowercase(),
+        bind,
+        db_path: db_path.to_string_lossy().to_string(),
+        control_socket: control_socket.to_string_lossy().to_string(),
+        key_path: key_path.to_string_lossy().to_string(),
+        control_token_hash: sha256_hex(raw_control_token.as_bytes()),
+        checkpoint_path: checkpoint_path.to_string_lossy().to_string(),
+        lease_ttl_secs: 300,
+        default_msg_ttl_secs: 86400,
+    };
+    config.save(&hub_config_path)?;
+
+    let db = Database::open(&db_path)?;
+    let _ = db.append_audit_sync(
+        &apo::crypto::generate_id("trc"),
+        "hub.initialized",
+        &owner,
+        &json!({
+            "owner": owner,
+            "public_authority": config.public_authority,
+            "kid": keypair.kid,
+        })
+        .to_string(),
+    )?;
+    let _ = db.write_checkpoint_sync(&keypair, &checkpoint_path)?;
+
+    println!("Initialized APO hub in {}", dir.display());
+    println!("  owner:            {}", config.owner);
+    println!("  public_authority: {}", config.public_authority);
+    println!("  key kid:          {}", keypair.kid);
+    println!("  control socket:   {}", control_socket.display());
+    println!("  control token:    {} (mode 0600)", control_token_path.display());
+    Ok(())
+}
+
+fn cmd_enroll(
+    machine: String,
+    tier: String,
+    expires_days: Option<i64>,
+    data_dir: Option<PathBuf>,
+) -> Result<()> {
+    let dir = data_dir.unwrap_or_else(default_hub_dir);
+    let cfg = HubConfig::load(&dir.join("hub.toml"))?;
+    let parsed_tier = Tier::parse(&tier).map_err(|e| anyhow!("{}", e))?;
+    let expires_at = expires_days.map(|d| (Utc::now() + Duration::days(d)).to_rfc3339());
+
+    let db = Database::open(Path::new(&cfg.db_path))?;
+    let (host, raw_token) = db
+        .enroll_host_sync(&machine, parsed_tier, expires_at, &cfg.owner)
+        .map_err(|e| anyhow!("{}", e))?;
+
+    println!("Enrolled host {} ({})", host.host_id, host.machine_label);
+    println!("  tier:  {}", host.tier);
+    println!("  token: {}", raw_token);
+    println!(
+        "\nRun on {}:\n  apo install --hub https://{} --token {}",
+        host.machine_label, cfg.public_authority, raw_token
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cmd_install(
+    hub: String,
+    token: String,
+    public_authority: Option<String>,
+    config_dir: Option<PathBuf>,
+    skip_service: bool,
+    skip_hooks: bool,
+    skip_notifier: bool,
+    skip_doctor: bool,
+) -> Result<()> {
+    let apo_home = config_dir.unwrap_or_else(default_apo_home);
+    let user_home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir)
+        .ok_or_else(|| anyhow!("cannot determine HOME directory"))?;
+
+    let authority = public_authority.unwrap_or_else(|| {
+        hub.trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    });
+
+    let apo_bin = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| "apo".to_string());
+
+    let summary = run_install(&InstallOptions {
+        hub_url: hub,
+        public_authority: authority,
+        token,
+        apo_home: apo_home.clone(),
+        user_home,
+        apo_bin,
+        skip_service,
+        skip_hooks,
+        skip_notifier,
+    })?;
+
+    println!("Installed APO host configuration:");
+    println!("  config: {}", summary.config_path.display());
+    println!("  token:  {} (mode 0600)", summary.token_path.display());
+    if let Some(ref p) = summary.service_path {
+        println!("  service: {}", p.display());
+    }
+    if let Some(ref p) = summary.claude_settings_path {
+        println!("  claude hooks+mcp: {}", p.display());
+    }
+    if let Some(ref p) = summary.agy_hooks_path {
+        println!("  antigravity hooks: {}", p.display());
+    }
+    if let Some(ref p) = summary.agy_mcp_path {
+        println!("  antigravity mcp:   {}", p.display());
+    }
+    if let Some(ref p) = summary.notifier_app_path {
+        println!("  macOS notifier:    {}", p.display());
+    }
+
+    if !skip_doctor {
+        println!();
+        let _ = cmd_doctor(Some(summary.config_path), None).await;
+    }
+    Ok(())
+}
+
+async fn cmd_doctor(config: Option<PathBuf>, data_dir: Option<PathBuf>) -> Result<()> {
+    println!("APO Doctor:");
+    let cfg_path = config.unwrap_or_else(default_host_config_path);
+    if cfg_path.exists() {
+        match HostConfig::load(&cfg_path) {
+            Ok(cfg) => {
+                println!("  [PASS] host config loaded: {}", cfg_path.display());
+                let token_path = expand_tilde(&cfg.hub.host_token_file);
+                if token_path.exists() {
+                    println!("  [PASS] host token exists: {}", token_path.display());
+                } else {
+                    println!("  [FAIL] host token missing: {}", token_path.display());
+                }
+
+                // Check hub healthz
+                let health_url = format!("{}/healthz", cfg.hub.url.trim_end_matches('/'));
+                let http = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(3))
+                    .build()?;
+                match http.get(&health_url).send().await {
+                    Ok(r) if r.status().is_success() => {
+                        println!("  [PASS] hub reachable: {}", cfg.hub.url);
+                    }
+                    Ok(r) => {
+                        println!("  [WARN] hub returned {}: {}", r.status(), cfg.hub.url);
+                    }
+                    Err(e) => {
+                        println!("  [WARN] hub unreachable ({}): {}", cfg.hub.url, e);
+                    }
+                }
+
+                // Check watch.sock
+                let sock = cfg.watch_socket_path();
+                match watch_ping(&sock) {
+                    Ok(resp) => {
+                        let seq = resp.get("event_seq").and_then(|v| v.as_i64()).unwrap_or(0);
+                        println!(
+                            "  [PASS] watch.sock responsive: {} (event_seq={})",
+                            sock.display(),
+                            seq
+                        );
+                    }
+                    Err(_) => {
+                        println!(
+                            "  [WARN] watch.sock not running at {} (start `apo watch`)",
+                            sock.display()
+                        );
+                    }
+                }
+            }
+            Err(e) => println!("  [FAIL] host config invalid: {}", e),
+        }
+    } else {
+        println!("  [WARN] host config not found at {}", cfg_path.display());
+    }
+
+    // Check hub directory if present
+    let hub_dir = data_dir.unwrap_or_else(default_hub_dir);
+    let hub_toml = hub_dir.join("hub.toml");
+    if hub_toml.exists() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(&hub_dir) {
+                let mode = meta.permissions().mode() & 0o777;
+                if mode == 0o700 {
+                    println!("  [PASS] hub data dir mode 0700: {}", hub_dir.display());
+                } else {
+                    println!(
+                        "  [WARN] hub data dir mode is {:o} (recommended 0700): {}",
+                        mode,
+                        hub_dir.display()
+                    );
+                }
+            }
+        }
+        if let Ok(hub_cfg) = HubConfig::load(&hub_toml) {
+            if let Ok(db) = Database::open(Path::new(&hub_cfg.db_path)) {
+                let cp = PathBuf::from(&hub_cfg.checkpoint_path);
+                if let Ok(report) = db.verify_audit_sync(Some(&cp)) {
+                    if report.valid {
+                        println!(
+                            "  [PASS] audit chain valid ({} events, {} checkpoints)",
+                            report.total_events, report.checkpoints_verified
+                        );
+                    } else {
+                        println!("  [FAIL] audit chain errors: {:?}", report.errors);
+                    }
+                }
+            }
+        }
+    }
+
+    // Check macOS notifier bundle if macOS
+    if cfg!(target_os = "macos") {
+        let app = notifier_app_dir();
+        if app.exists() {
+            let status = Command::new("codesign")
+                .args(["--verify", "--deep"])
+                .arg(&app)
+                .status();
+            match status {
+                Ok(s) if s.success() => {
+                    println!("  [PASS] APO Notifier.app signed: {}", app.display());
+                }
+                _ => {
+                    println!("  [WARN] APO Notifier.app signature check failed: {}", app.display());
+                }
+            }
+        } else {
+            println!("  [WARN] APO Notifier.app not installed at {}", app.display());
+        }
+    }
+
+    Ok(())
+}
+
+async fn cmd_serve(data_dir: Option<PathBuf>, bind_override: Option<String>) -> Result<()> {
+    let dir = data_dir.unwrap_or_else(default_hub_dir);
+    let mut cfg = HubConfig::load(&dir.join("hub.toml"))
+        .with_context(|| format!("load hub.toml from {} (run `apo init` first)", dir.display()))?;
+    if let Some(b) = bind_override {
+        cfg.bind = b;
+    }
+    let keypair = KeyPair::load_from_path(Path::new(&cfg.key_path))?;
+    let db = Database::open(Path::new(&cfg.db_path))?;
+
+    let mut running = start_server(cfg.clone(), db, keypair).await?;
+    tracing::info!(
+        "apo serve listening on http://{} (control.sock: {})",
+        running.http_addr,
+        running.control_sock_path.display()
+    );
+    tokio::signal::ctrl_c().await?;
+    running.shutdown();
+    Ok(())
+}
+
+async fn call_control_plane(
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+    data_dir: Option<PathBuf>,
+    hub_url: Option<String>,
+    control_token: Option<String>,
+) -> Result<(u16, Value)> {
+    if let Some(url) = hub_url {
+        let tok = control_token
+            .or_else(|| std::env::var("APO_CONTROL_TOKEN").ok())
+            .ok_or_else(|| anyhow!("--control-token or APO_CONTROL_TOKEN required with --hub-url"))?;
+        let client = reqwest::Client::new();
+        let full = format!("{}{}", url.trim_end_matches('/'), path);
+        let mut req = client.request(method, &full).bearer_auth(tok);
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        let resp = req.send().await?;
+        let status = resp.status().as_u16();
+        let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+        return Ok((status, val));
+    }
+
+    let dir = data_dir.unwrap_or_else(default_hub_dir);
+    let sock = dir.join("control.sock");
+    unix_control_request(&sock, method, path, body, control_token.as_deref()).await
+}
+
+async fn cmd_halt(
+    scope: String,
+    reason: String,
+    data_dir: Option<PathBuf>,
+    hub_url: Option<String>,
+    control_token: Option<String>,
+) -> Result<()> {
+    let res = call_control_plane(
+        Method::POST,
+        "/v1/control/halts",
+        Some(json!({ "scope": scope, "reason": reason })),
+        data_dir.clone(),
+        hub_url.clone(),
+        control_token.clone(),
+    )
+    .await;
+
+    match res {
+        Ok((code, body)) if (200..300).contains(&code) => {
+            println!("Halted scope '{}': {}", scope, body);
+            Ok(())
+        }
+        Ok((code, body)) => Err(anyhow!("halt failed ({}): {}", code, body)),
+        Err(_) if hub_url.is_none() => {
+            // Offline fallback: write directly to hub SQLite when hub daemon isn't running
+            let dir = data_dir.unwrap_or_else(default_hub_dir);
+            let cfg = HubConfig::load(&dir.join("hub.toml"))?;
+            let db = Database::open(Path::new(&cfg.db_path))?;
+            let (halt, _) = db
+                .set_halt(scope.clone(), reason, "human_operator".to_string())
+                .await
+                .map_err(|e| anyhow!("{}", e))?;
+            println!("Halted scope '{}' (offline DB): {}", halt.scope, halt.reason);
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+async fn cmd_resume(
+    scope: String,
+    data_dir: Option<PathBuf>,
+    hub_url: Option<String>,
+    control_token: Option<String>,
+) -> Result<()> {
+    let path = format!("/v1/control/halts/{}", scope);
+    let res = call_control_plane(
+        Method::DELETE,
+        &path,
+        None,
+        data_dir.clone(),
+        hub_url.clone(),
+        control_token.clone(),
+    )
+    .await;
+
+    match res {
+        Ok((code, body)) if (200..300).contains(&code) => {
+            println!("Resumed scope '{}': {}", scope, body);
+            Ok(())
+        }
+        Ok((code, body)) => Err(anyhow!("resume failed ({}): {}", code, body)),
+        Err(_) if hub_url.is_none() => {
+            let dir = data_dir.unwrap_or_else(default_hub_dir);
+            let cfg = HubConfig::load(&dir.join("hub.toml"))?;
+            let db = Database::open(Path::new(&cfg.db_path))?;
+            let (removed, _) = db
+                .remove_halt(scope.clone(), "human_operator".to_string())
+                .await
+                .map_err(|e| anyhow!("{}", e))?;
+            println!("Resumed scope '{}' (offline DB, removed={})", scope, removed);
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+async fn cmd_trace(
+    msg_id: String,
+    data_dir: Option<PathBuf>,
+    hub_url: Option<String>,
+    control_token: Option<String>,
+    as_json: bool,
+) -> Result<()> {
+    let path = format!("/v1/control/trace/{}", msg_id);
+    let bundle_val = match call_control_plane(
+        Method::GET,
+        &path,
+        None,
+        data_dir.clone(),
+        hub_url.clone(),
+        control_token,
+    )
+    .await
+    {
+        Ok((200, val)) => val,
+        Ok((code, val)) => return Err(anyhow!("trace failed ({}): {}", code, val)),
+        Err(_) if hub_url.is_none() => {
+            let dir = data_dir.unwrap_or_else(default_hub_dir);
+            let cfg = HubConfig::load(&dir.join("hub.toml"))?;
+            let db = Database::open(Path::new(&cfg.db_path))?;
+            let bundle = db
+                .get_trace(msg_id.clone())
+                .await
+                .map_err(|e| anyhow!("{}", e))?
+                .ok_or_else(|| anyhow!("message not found: {}", msg_id))?;
+            serde_json::to_value(&bundle)?
+        }
+        Err(e) => return Err(e),
+    };
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&bundle_val)?);
+        return Ok(());
+    }
+
+    let msg = &bundle_val["message"];
+    let state = &bundle_val["state"];
+    println!(
+        "Trace {} (trace_id={})",
+        msg["id"].as_str().unwrap_or(""),
+        msg["trace_id"].as_str().unwrap_or("")
+    );
+    println!(
+        "  from: {} -> to: {}  (thread: {}, seq: {}, tainted: {})",
+        msg["from_addr"].as_str().unwrap_or(""),
+        msg["to_addr"].as_str().unwrap_or(""),
+        msg["thread_id"].as_str().unwrap_or(""),
+        msg["thread_seq"],
+        msg["tainted"]
+    );
+    println!(
+        "  state: {} (version={}, claimed_by={:?})",
+        state["state"].as_str().unwrap_or(""),
+        state["version"],
+        state["claimed_by"].as_str()
+    );
+    println!("  transitions:");
+    if let Some(arr) = bundle_val["transitions"].as_array() {
+        for t in arr {
+            println!(
+                "    [{}] {} -> {} by {} @ {}",
+                t["seq"],
+                t["from_state"].as_str().unwrap_or("NONE"),
+                t["to_state"].as_str().unwrap_or(""),
+                t["actor"].as_str().unwrap_or(""),
+                t["ts"].as_str().unwrap_or("")
+            );
+        }
+    }
+    println!("  audit_events:");
+    if let Some(arr) = bundle_val["audit_events"].as_array() {
+        for a in arr {
+            println!(
+                "    [seq={}] {} by {} hash={}.. @ {}",
+                a["seq"],
+                a["event_type"].as_str().unwrap_or(""),
+                a["actor"].as_str().unwrap_or(""),
+                &a["event_hash"].as_str().unwrap_or("")[..12.min(a["event_hash"].as_str().unwrap_or("").len())],
+                a["ts"].as_str().unwrap_or("")
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_tail(
+    host_plane: bool,
+    last_event_id: Option<i64>,
+    data_dir: Option<PathBuf>,
+    config: Option<PathBuf>,
+    hub_url: Option<String>,
+    control_token: Option<String>,
+) -> Result<()> {
+    if host_plane {
+        let cfg_path = config.unwrap_or_else(default_host_config_path);
+        let cfg = HostConfig::load(&cfg_path)?;
+        let token = cfg.read_host_token()?;
+        let url = format!("{}/v1/host/events", cfg.hub.url.trim_end_matches('/'));
+        let client = reqwest::Client::new();
+        let mut req = client
+            .get(&url)
+            .bearer_auth(token)
+            .header("accept", "text/event-stream");
+        if let Some(id) = last_event_id {
+            req = req.header("last-event-id", id.to_string());
+        }
+        let resp = req.send().await?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("tail /v1/host/events failed: {}", resp.status()));
+        }
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk?;
+            print!("{}", String::from_utf8_lossy(&bytes));
+        }
+        return Ok(());
+    }
+
+    if let Some(url) = hub_url {
+        let tok = control_token
+            .or_else(|| std::env::var("APO_CONTROL_TOKEN").ok())
+            .ok_or_else(|| anyhow!("--control-token or APO_CONTROL_TOKEN required with --hub-url"))?;
+        let full = format!("{}/v1/control/events", url.trim_end_matches('/'));
+        let client = reqwest::Client::new();
+        let mut req = client
+            .get(&full)
+            .bearer_auth(tok)
+            .header("accept", "text/event-stream");
+        if let Some(id) = last_event_id {
+            req = req.header("last-event-id", id.to_string());
+        }
+        let resp = req.send().await?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("tail /v1/control/events failed: {}", resp.status()));
+        }
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk?;
+            print!("{}", String::from_utf8_lossy(&bytes));
+        }
+        return Ok(());
+    }
+
+    let dir = data_dir.unwrap_or_else(default_hub_dir);
+    let sock = dir.join("control.sock");
+    unix_control_sse(&sock, "/v1/control/events", last_event_id, |line| {
+        println!("{}", line);
+        true
+    })
+    .await
+}
+
+fn cmd_audit_verify(data_dir: Option<PathBuf>, as_json: bool) -> Result<()> {
+    let dir = data_dir.unwrap_or_else(default_hub_dir);
+    let cfg = HubConfig::load(&dir.join("hub.toml"))?;
+    let db = Database::open(Path::new(&cfg.db_path))?;
+    let cp_path = PathBuf::from(&cfg.checkpoint_path);
+    let report = db
+        .verify_audit_sync(Some(&cp_path))
+        .map_err(|e| anyhow!("{}", e))?;
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else if report.valid {
+        println!(
+            "OK: verified {} audit events (last_seq={}, checkpoints_verified={})",
+            report.total_events, report.last_seq, report.checkpoints_verified
+        );
+    } else {
+        eprintln!("FAILED: audit chain integrity check failed:");
+        for err in &report.errors {
+            eprintln!("  - {}", err);
+        }
+    }
+
+    if !report.valid {
+        std::process::exit(1);
+    }
+    Ok(())
+}

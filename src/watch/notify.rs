@@ -1,0 +1,115 @@
+use crate::config::{expand_tilde, NotificationsConfig};
+use anyhow::Result;
+use serde_json::json;
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::Duration;
+
+pub fn notifier_app_dir() -> PathBuf {
+    expand_tilde("~/Library/Application Support/apo/APO Notifier.app")
+}
+
+pub fn notifier_app_binary() -> PathBuf {
+    notifier_app_dir().join("Contents/MacOS/apo-notifier")
+}
+
+/// Build an argv-safe command tuple `(program, args)` for desktop notifications.
+/// Strictly zero shell interpolation (`sh -c` is never used).
+pub fn build_notification_argv(
+    backend: &str,
+    title: &str,
+    message: &str,
+    url: Option<&str>,
+) -> Option<(String, Vec<String>)> {
+    match backend {
+        "none" | "webhook" => None,
+        "terminal_notifier" => {
+            let mut args = vec![
+                "-title".to_string(),
+                title.to_string(),
+                "-message".to_string(),
+                message.to_string(),
+            ];
+            if let Some(u) = url {
+                args.push("-open".to_string());
+                args.push(u.to_string());
+            }
+            Some(("terminal-notifier".to_string(), args))
+        }
+        "notifier_app" => {
+            let bin = notifier_app_binary();
+            if bin.exists() {
+                let mut args = vec![
+                    "--title".to_string(),
+                    title.to_string(),
+                    "--message".to_string(),
+                    message.to_string(),
+                ];
+                if let Some(u) = url {
+                    args.push("--url".to_string());
+                    args.push(u.to_string());
+                }
+                Some((bin.to_string_lossy().to_string(), args))
+            } else if cfg!(target_os = "macos") {
+                Some(build_osascript_argv(title, message))
+            } else {
+                None
+            }
+        }
+        "osascript" => Some(build_osascript_argv(title, message)),
+        _ => None,
+    }
+}
+
+/// Argv-parameterized `osascript` invocation — user/static strings passed strictly via `argv`,
+/// never interpolated into AppleScript source.
+pub fn build_osascript_argv(title: &str, message: &str) -> (String, Vec<String>) {
+    (
+        "osascript".to_string(),
+        vec![
+            "-e".to_string(),
+            "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run"
+                .to_string(),
+            "--".to_string(),
+            title.to_string(),
+            message.to_string(),
+        ],
+    )
+}
+
+/// Dispatch a static-text notification according to `[notifications]` config.
+pub async fn send_notification(
+    cfg: &NotificationsConfig,
+    title: &str,
+    message: &str,
+    url: Option<&str>,
+) -> Result<()> {
+    if cfg.backend == "none" {
+        return Ok(());
+    }
+    if cfg.backend == "webhook" {
+        if !cfg.webhook_url.trim().is_empty() {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()?;
+            let _ = client
+                .post(&cfg.webhook_url)
+                .json(&json!({
+                    "title": title,
+                    "message": message,
+                    "url": url,
+                }))
+                .send()
+                .await;
+        }
+        return Ok(());
+    }
+
+    if let Some((prog, args)) = build_notification_argv(&cfg.backend, title, message, url) {
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = Command::new(&prog).args(&args).status();
+        })
+        .await;
+    }
+    Ok(())
+}

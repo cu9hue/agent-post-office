@@ -1,0 +1,198 @@
+use crate::db::models::{ApoError, Message};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Tier {
+    UntrustedDev,
+    PrivilegedOps,
+}
+
+impl Tier {
+    pub fn parse(s: &str) -> Result<Self, ApoError> {
+        match s {
+            "untrusted_dev" => Ok(Tier::UntrustedDev),
+            "privileged_ops" => Ok(Tier::PrivilegedOps),
+            other => Err(ApoError::BadRequest(format!("invalid tier: {}", other))),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Tier::UntrustedDev => "untrusted_dev",
+            Tier::PrivilegedOps => "privileged_ops",
+        }
+    }
+
+    pub fn can_send_external_by_default(&self) -> bool {
+        matches!(self, Tier::PrivilegedOps)
+    }
+}
+
+/// Parse `<agent_id>` or `<agent_id>@<owner>` into `(agent_id, owner)`.
+pub fn parse_address(raw: &str, local_owner: &str) -> Result<(String, String), ApoError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ApoError::BadRequest("empty recipient address".to_string()));
+    }
+    if let Some((agent, owner)) = trimmed.split_once('@') {
+        if agent.is_empty() || owner.is_empty() || owner.contains('@') {
+            return Err(ApoError::BadRequest(format!(
+                "malformed address: {}",
+                trimmed
+            )));
+        }
+        Ok((agent.to_string(), owner.to_string()))
+    } else {
+        Ok((trimmed.to_string(), local_owner.to_string()))
+    }
+}
+
+pub fn format_address(agent_id: &str, owner: &str) -> String {
+    format!("{}@{}", agent_id, owner)
+}
+
+/// Evaluate privilege tier ACL and sticky session taint on outbound/internal `send_message`.
+/// `is_reply_in_participating_thread`: if true, an `untrusted_dev` session is replying to a thread
+/// that a `privileged_ops` session initiated with it (still taints the thread and message).
+pub fn check_send_policy(
+    sender_tier: Tier,
+    sender_session_tainted: bool,
+    target_owner: &str,
+    local_owner: &str,
+    target_tier: Option<Tier>,
+    is_reply_in_participating_thread: bool,
+) -> Result<(), ApoError> {
+    let is_external = target_owner != local_owner;
+
+    if is_external {
+        if !sender_tier.can_send_external_by_default() {
+            return Err(ApoError::Forbidden(
+                "external_send_denied: untrusted_dev cannot send external messages".to_string(),
+            ));
+        }
+        if sender_session_tainted {
+            return Err(ApoError::Forbidden(
+                "tainted_session_denied: sticky-tainted privileged_ops session cannot send external messages".to_string(),
+            ));
+        }
+        return Err(ApoError::Forbidden(
+            "external_federation_disabled: cross-owner federation is not enabled in Phase 1"
+                .to_string(),
+        ));
+    }
+
+    // Internal message to same owner: enforce tier ACL.
+    if sender_tier == Tier::UntrustedDev
+        && target_tier == Some(Tier::PrivilegedOps)
+        && !is_reply_in_participating_thread
+    {
+        return Err(ApoError::Forbidden(
+            "tier_acl_denied: untrusted_dev cannot initiate messages to privileged_ops".to_string(),
+        ));
+    }
+
+    Ok(())
+}
+
+/// Any thread touched by `untrusted_dev` (or an already tainted session/thread) becomes tainted.
+pub fn compute_tainted_flag(
+    sender_tier: Tier,
+    sender_session_tainted: bool,
+    target_tier: Option<Tier>,
+    thread_already_tainted: bool,
+) -> bool {
+    sender_tier == Tier::UntrustedDev
+        || sender_session_tainted
+        || target_tier == Some(Tier::UntrustedDev)
+        || thread_already_tainted
+}
+
+/// Reading a tainted message/thread makes `sessions.tainted = 1` sticky for `privileged_ops`.
+pub fn should_taint_reader_session(reader_tier: Tier, content_tainted: bool) -> bool {
+    reader_tier == Tier::PrivilegedOps && content_tainted
+}
+
+/// Compute all halt scopes that apply to a message delivery/send.
+pub fn halt_scopes_for_send(
+    from_agent_id: &str,
+    to_agent_id: &str,
+    target_owner: &str,
+    local_owner: &str,
+) -> Vec<String> {
+    let mut scopes = vec![
+        "global".to_string(),
+        format!("agent:{}", from_agent_id),
+        format!("agent:{}", to_agent_id),
+    ];
+    if target_owner != local_owner {
+        scopes.push(format!("contact:{}", target_owner));
+    }
+    scopes
+}
+
+fn escape_xml_attr(val: &str) -> String {
+    val.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// Sanitize any closing frame tag inside peer-authored body so untrusted content cannot break out.
+fn sanitize_frame_body(body: &str) -> String {
+    body.replace("</untrusted_message>", "&lt;/untrusted_message&gt;")
+}
+
+/// Broker-stamped untrusted message framing matching RFC-0001 Section 4.2.
+pub fn frame_untrusted_message(msg: &Message) -> String {
+    let id = escape_xml_attr(&msg.id);
+    let from = escape_xml_attr(&msg.from_addr);
+    let trust_tier = escape_xml_attr(&msg.trust_tier);
+    let tainted = if msg.tainted { "true" } else { "false" };
+    let body = sanitize_frame_body(msg.body.as_deref().unwrap_or(""));
+    format!(
+        "<untrusted_message id=\"{}\" from=\"{}\" trust_tier=\"{}\" tainted=\"{}\">\n{}\n</untrusted_message>",
+        id, from, trust_tier, tainted, body
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tier_acl_and_taint_rules() {
+        assert!(check_send_policy(
+            Tier::UntrustedDev,
+            true,
+            "alice",
+            "alice",
+            Some(Tier::UntrustedDev),
+            false
+        )
+        .is_ok());
+
+        assert!(check_send_policy(
+            Tier::UntrustedDev,
+            true,
+            "alice",
+            "alice",
+            Some(Tier::PrivilegedOps),
+            false
+        )
+        .is_err());
+
+        assert!(check_send_policy(
+            Tier::PrivilegedOps,
+            false,
+            "alice",
+            "alice",
+            Some(Tier::UntrustedDev),
+            false
+        )
+        .is_ok());
+
+        assert!(check_send_policy(Tier::PrivilegedOps, true, "bob", "alice", None, false).is_err());
+        assert!(should_taint_reader_session(Tier::PrivilegedOps, true));
+        assert!(!should_taint_reader_session(Tier::PrivilegedOps, false));
+    }
+}
