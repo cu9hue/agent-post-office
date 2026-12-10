@@ -30,6 +30,10 @@ impl Tier {
     }
 }
 
+pub const MAX_EXTERNAL_ID_LEN: usize = 128;
+pub const MAX_DISPLAY_NAME_LEN: usize = 64;
+pub const MAX_REMOTE_FAST_LANE_HANDLERS: usize = 64;
+
 /// Validate `preferred_agent_id`: strictly `^[a-zA-Z0-9._-]{1,64}$`.
 pub fn validate_agent_id(id: &str) -> Result<(), ApoError> {
     if id.is_empty() || id.len() > 64 {
@@ -46,6 +50,72 @@ pub fn validate_agent_id(id: &str) -> Result<(), ApoError> {
         ));
     }
     Ok(())
+}
+
+/// Validate an untrusted external identifier (`trace_id`, `remote_thread_id`, `remote_msg_id`):
+/// strictly `^[a-zA-Z0-9._:-]{1,128}$`.
+pub fn validate_external_id(id: &str, field: &str) -> Result<(), ApoError> {
+    if id.is_empty() || id.len() > MAX_EXTERNAL_ID_LEN {
+        return Err(ApoError::BadRequest(format!(
+            "{} must be 1..={} characters",
+            field, MAX_EXTERNAL_ID_LEN
+        )));
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+    {
+        return Err(ApoError::BadRequest(format!(
+            "{} must match ^[a-zA-Z0-9._:-]{{1,{}}}$",
+            field, MAX_EXTERNAL_ID_LEN
+        )));
+    }
+    Ok(())
+}
+
+/// Sanitize and cap a contact `display_name`: strip control chars and angle brackets,
+/// collapse whitespace to single spaces, and truncate to `MAX_DISPLAY_NAME_LEN` chars.
+pub fn sanitize_display_name(raw: &str, fallback: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(MAX_DISPLAY_NAME_LEN));
+    let mut prev_ws = true;
+    for ch in raw.chars() {
+        if ch == '<' || ch == '>' {
+            continue;
+        }
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_ws {
+                cleaned.push(' ');
+                prev_ws = true;
+            }
+            continue;
+        }
+        cleaned.push(ch);
+        prev_ws = false;
+        if cleaned.chars().count() >= MAX_DISPLAY_NAME_LEN {
+            break;
+        }
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        fallback.chars().take(MAX_DISPLAY_NAME_LEN).collect()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Filter and cap advertised remote Fast Lane handler names strictly via `validate_agent_id`.
+pub fn sanitize_remote_fast_lane_handlers(handlers: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for h in handlers {
+        let trimmed = h.trim();
+        if validate_agent_id(trimmed).is_ok() && !out.iter().any(|x| x == trimmed) {
+            out.push(trimmed.to_string());
+            if out.len() >= MAX_REMOTE_FAST_LANE_HANDLERS {
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// Parse `<agent_id>` or `<agent_id>@<owner>` into `(agent_id, owner)`.

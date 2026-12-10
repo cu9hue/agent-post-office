@@ -98,12 +98,23 @@ pub async fn send_notification(
         return Ok(());
     }
     if cfg.backend == "webhook" {
-        if !cfg.webhook_url.trim().is_empty() {
-            let client = reqwest::Client::builder()
-                .timeout(Duration::from_secs(5))
-                .build()?;
+        let raw_url = cfg.webhook_url.trim();
+        if !raw_url.is_empty() {
+            let parsed_url = crate::server::audit_mirror::validate_mirror_webhook_url_with_opts(
+                raw_url,
+                cfg.allow_private_webhook_ips,
+            )
+            .map_err(|reason| anyhow::anyhow!("unsafe notification webhook_url: {}", reason))?;
+            let client = crate::server::audit_mirror::build_ssrf_safe_http_client(
+                &parsed_url,
+                cfg.allow_private_webhook_ips,
+                Duration::from_secs(5),
+                None,
+            )
+            .await
+            .map_err(|err| anyhow::anyhow!("notification webhook client blocked: {}", err))?;
             let _ = client
-                .post(&cfg.webhook_url)
+                .post(parsed_url)
                 .json(&json!({
                     "title": title,
                     "message": message,

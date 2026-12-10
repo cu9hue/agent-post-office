@@ -245,6 +245,10 @@ pub struct HubConfig {
     pub outbox_max_attempts: i64,
     #[serde(default)]
     pub trusted_proxy_ips: Vec<String>,
+    /// Explicitly opt in to trusting `Tailscale-User-Login` headers from loopback (`127.0.0.1` / `::1`)
+    /// reverse proxies (e.g. local `tailscale serve`). Default: `false` (fail-closed).
+    #[serde(default)]
+    pub trust_loopback_tailscale_proxy: bool,
     #[serde(default)]
     pub notifications: NotificationsConfig,
     #[serde(default)]

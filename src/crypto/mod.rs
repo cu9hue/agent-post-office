@@ -1,6 +1,6 @@
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -116,9 +116,13 @@ impl KeyPair {
         sha256_hex(self.verifying.as_bytes())
     }
 
-    /// Internal 32-byte key material used to derive hub-local MACs (e.g. per-form CSRF tokens).
-    pub(crate) fn secret_bytes(&self) -> [u8; 32] {
-        self.signing.to_bytes()
+    /// Derive a dedicated 32-byte CSRF MAC subkey (`SHA-256("apo-csrf-key-v1" || ed25519_seed)`)
+    /// so raw Ed25519 signing key material is never reused directly in CSRF MAC calculations.
+    pub fn csrf_subkey(&self) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(b"apo-csrf-key-v1");
+        hasher.update(self.signing.to_bytes());
+        hasher.finalize().into()
     }
 
     pub fn to_stored(&self) -> StoredKeypair {
@@ -176,7 +180,7 @@ pub fn verify_ed25519(public_hex: &str, payload: &[u8], signature_hex: &str) -> 
         .map_err(|_| anyhow!("invalid signature length"))?;
     let sig = Signature::from_bytes(&sig_arr);
 
-    Ok(verifying.verify(payload, &sig).is_ok())
+    Ok(verifying.verify_strict(payload, &sig).is_ok())
 }
 
 /// Maximum message/lease TTL allowed (365 days) to prevent `chrono::Duration` overflow panics
@@ -322,7 +326,49 @@ pub fn compute_proposal_hash(
     ])
 }
 
-/// Derive a per-render stateless CSRF token bound to `(scope, binding)` using the hub's keypair secret.
+/// Standard RFC 2104 HMAC-SHA256.
+pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    const BLOCK_SIZE: usize = 64;
+    let mut key_block = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let digest = Sha256::digest(key);
+        key_block[..32].copy_from_slice(&digest);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(message);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    outer.finalize().into()
+}
+
+fn csrf_mac_hex(key: &KeyPair, scope: &str, binding: &str, nonce: &str, exp_str: &str) -> String {
+    let subkey = key.csrf_subkey();
+    let msg = length_prefixed_bytes(&[
+        b"apo-csrf-v1",
+        scope.as_bytes(),
+        binding.as_bytes(),
+        nonce.as_bytes(),
+        exp_str.as_bytes(),
+    ]);
+    hex::encode(hmac_sha256(&subkey, &msg))
+}
+
+/// Derive a per-render stateless CSRF token bound to `(scope, binding)` using HMAC-SHA256
+/// over a dedicated CSRF subkey derived from the hub's keypair.
 /// Format: `<nonce>.<exp_unix>.<mac_hex>`
 pub fn derive_csrf_token(key: &KeyPair, scope: &str, binding: &str, ttl_secs: i64) -> String {
     let mut nonce_bytes = [0u8; 16];
@@ -330,15 +376,7 @@ pub fn derive_csrf_token(key: &KeyPair, scope: &str, binding: &str, ttl_secs: i6
     let nonce = hex::encode(nonce_bytes);
     let exp = (Utc::now() + chrono::Duration::seconds(ttl_secs)).timestamp();
     let exp_str = exp.to_string();
-    let secret = key.secret_bytes();
-    let mac = length_prefixed_sha256(&[
-        b"apo-csrf-v1",
-        &secret,
-        scope.as_bytes(),
-        binding.as_bytes(),
-        nonce.as_bytes(),
-        exp_str.as_bytes(),
-    ]);
+    let mac = csrf_mac_hex(key, scope, binding, &nonce, &exp_str);
     format!("{}.{}.{}", nonce, exp_str, mac)
 }
 
@@ -363,15 +401,7 @@ pub fn verify_csrf_token(key: &KeyPair, scope: &str, binding: &str, token: &str)
     if Utc::now().timestamp() > exp {
         return false;
     }
-    let secret = key.secret_bytes();
-    let expected_mac = length_prefixed_sha256(&[
-        b"apo-csrf-v1",
-        &secret,
-        scope.as_bytes(),
-        binding.as_bytes(),
-        nonce.as_bytes(),
-        exp_str.as_bytes(),
-    ]);
+    let expected_mac = csrf_mac_hex(key, scope, binding, nonce, exp_str);
     constant_time_eq(&expected_mac, provided_mac)
 }
 

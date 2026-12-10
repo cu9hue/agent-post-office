@@ -15,6 +15,86 @@ const MIRROR_BACKOFF_MS: [u64; 3] = [150, 400, 1000];
 const MIRROR_DNS_TIMEOUT: Duration = Duration::from_secs(5);
 const MIRROR_SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Errors returned while constructing an SSRF-hardened, DNS-pinned HTTP client.
+#[derive(Debug, Clone)]
+pub enum SsrfClientError {
+    Blocked(String),
+    Dns(String),
+    Build(String),
+}
+
+impl std::fmt::Display for SsrfClientError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SsrfClientError::Blocked(msg)
+            | SsrfClientError::Dns(msg)
+            | SsrfClientError::Build(msg) => write!(f, "{}", msg),
+        }
+    }
+}
+
+/// Build an SSRF-hardened HTTP client (`Policy::none()`, `.no_proxy()`, bounded timeout) for a URL
+/// already validated by `validate_mirror_webhook_url_with_opts`.
+/// For DNS hostnames, resolves with a timeout, checks every returned IP with
+/// `is_blocked_resolved_ip`, and pins all validated addresses via `resolve_to_addrs`.
+pub async fn build_ssrf_safe_http_client(
+    parsed_url: &url::Url,
+    allow_private: bool,
+    timeout: Duration,
+    literal_ip_client: Option<&reqwest::Client>,
+) -> Result<reqwest::Client, SsrfClientError> {
+    match parsed_url.host() {
+        Some(url::Host::Domain(domain)) => {
+            let port = parsed_url.port_or_known_default().unwrap_or(443);
+            let is_loopback_host = is_loopback_domain(domain);
+            let addrs: Vec<_> = tokio::time::timeout(
+                MIRROR_DNS_TIMEOUT,
+                tokio::net::lookup_host((domain, port)),
+            )
+            .await
+            .map_err(|_| SsrfClientError::Dns(format!("DNS lookup timed out for {}", domain)))?
+            .map_err(|e| SsrfClientError::Dns(format!("DNS lookup failed for {}: {}", domain, e)))?
+            .collect();
+            if addrs.is_empty() {
+                return Err(SsrfClientError::Dns(format!(
+                    "DNS returned no addresses for {}",
+                    domain
+                )));
+            }
+            if let Some(bad) = addrs
+                .iter()
+                .find(|a| is_blocked_resolved_ip(a.ip(), is_loopback_host, allow_private))
+            {
+                return Err(SsrfClientError::Blocked(format!(
+                    "blocked DNS resolution for {} to disallowed IP {}",
+                    domain,
+                    bad.ip()
+                )));
+            }
+            reqwest::Client::builder()
+                .timeout(timeout)
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .resolve_to_addrs(domain, &addrs)
+                .build()
+                .map_err(|e| SsrfClientError::Build(format!("build pinned HTTP client: {}", e)))
+        }
+        Some(url::Host::Ipv4(_)) | Some(url::Host::Ipv6(_)) => {
+            if let Some(client) = literal_ip_client {
+                Ok(client.clone())
+            } else {
+                reqwest::Client::builder()
+                    .timeout(timeout)
+                    .redirect(reqwest::redirect::Policy::none())
+                    .no_proxy()
+                    .build()
+                    .map_err(|e| SsrfClientError::Build(format!("build HTTP client: {}", e)))
+            }
+        }
+        None => Err(SsrfClientError::Blocked("URL missing host".to_string())),
+    }
+}
+
 /// Validate `[audit].mirror_webhook_url` for SSRF safety (default: blocks RFC1918/ULA/CGNAT).
 pub fn validate_mirror_webhook_url(raw: &str) -> Result<url::Url, String> {
     validate_mirror_webhook_url_with_opts(raw, false)
@@ -134,40 +214,14 @@ pub async fn deliver_checkpoint_webhook_once(
         None,
     );
 
-    let client = match parsed_url.host() {
-        Some(url::Host::Domain(domain)) => {
-            let port = parsed_url.port_or_known_default().unwrap_or(443);
-            let is_loopback_host = is_loopback_domain(domain);
-            let addrs: Vec<_> = tokio::time::timeout(
-                MIRROR_DNS_TIMEOUT,
-                tokio::net::lookup_host((domain, port)),
-            )
-            .await
-            .map_err(|_| format!("DNS lookup timed out for {}", domain))?
-            .map_err(|e| format!("DNS lookup failed for {}: {}", domain, e))?
-            .collect();
-            if addrs.is_empty() {
-                return Err(format!("DNS returned no addresses for {}", domain));
-            }
-            if let Some(bad) = addrs
-                .iter()
-                .find(|a| is_blocked_resolved_ip(a.ip(), is_loopback_host, allow_private))
-            {
-                return Err(format!(
-                    "blocked mirror_webhook_url DNS resolution to disallowed IP {}",
-                    bad.ip()
-                ));
-            }
-            reqwest::Client::builder()
-                .timeout(Duration::from_secs(5))
-                .redirect(reqwest::redirect::Policy::none())
-                .no_proxy()
-                .resolve_to_addrs(domain, &addrs)
-                .build()
-                .map_err(|e| format!("build pinned HTTP client: {}", e))?
-        }
-        _ => app.webhook_http.clone(),
-    };
+    let client = build_ssrf_safe_http_client(
+        &parsed_url,
+        allow_private,
+        Duration::from_secs(5),
+        Some(&app.webhook_http),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
 
     let mut req = client
         .post(parsed_url)

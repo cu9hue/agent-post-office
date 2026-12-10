@@ -242,6 +242,8 @@ pub struct ReplyTokenRecord {
     pub contact_id: String,
     pub expires_at: String,
     pub consumed_at: Option<String>,
+    #[serde(default)]
+    pub pin_failures: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

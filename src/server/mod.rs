@@ -98,6 +98,8 @@ impl AgentRateLimiter {
 
 pub const MAX_TIER0_PIN_FAILURES: u32 = 5;
 pub const MAX_TRACE_USAGE_BODY_BYTES: usize = 16 * 1024;
+pub const MAX_PEER_CLOCK_OFFSET_SECS: i64 = 300;
+pub const PEER_CLOCK_OFFSET_TTL: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ContactsFileFingerprint {
@@ -156,14 +158,14 @@ pub struct AppState {
     pub ui_port: AtomicU16,
     pub ui_addr: Mutex<Option<SocketAddr>>,
     pub outbox_notify: Arc<Notify>,
+    pub outbox_http: reqwest::Client,
     pub webhook_http: reqwest::Client,
     pub webhook_semaphore: Arc<tokio::sync::Semaphore>,
     pub audit_mirror_tx: tokio::sync::watch::Sender<Option<crate::crypto::AuditCheckpoint>>,
     contacts_cache: Mutex<ContactsCache>,
     global_halt_cancel: Mutex<CancellationToken>,
     scoped_halt_cancels: Mutex<HashMap<String, CancellationToken>>,
-    tier0_pin_failures: Mutex<HashMap<String, u32>>,
-    peer_clock_offsets: Mutex<HashMap<String, i64>>,
+    peer_clock_offsets: Mutex<HashMap<String, (i64, Instant)>>,
     breaker_threshold_val: AtomicI64,
     breaker_open_secs_val: AtomicI64,
     outbox_backoff_base_ms_val: AtomicI64,
@@ -189,6 +191,12 @@ impl AppState {
             AgentRateLimiter::new(config.rate_limit_per_min.saturating_mul(2));
         let preauth_global_rate_limiter =
             AgentRateLimiter::new(config.rate_limit_per_min.saturating_mul(10));
+        let outbox_http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .expect("failed to build hardened outbox HTTP client");
         let webhook_http = reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
             .redirect(reqwest::redirect::Policy::none())
@@ -216,13 +224,13 @@ impl AppState {
             ui_port: AtomicU16::new(0),
             ui_addr: Mutex::new(None),
             outbox_notify: Arc::new(Notify::new()),
+            outbox_http,
             webhook_http,
             webhook_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
             audit_mirror_tx,
             contacts_cache: Mutex::new(ContactsCache::default()),
             global_halt_cancel: Mutex::new(CancellationToken::new()),
             scoped_halt_cancels: Mutex::new(HashMap::new()),
-            tier0_pin_failures: Mutex::new(HashMap::new()),
             peer_clock_offsets: Mutex::new(HashMap::new()),
             breaker_threshold_val: AtomicI64::new(breaker_threshold),
             breaker_open_secs_val: AtomicI64::new(breaker_open_secs),
@@ -408,44 +416,52 @@ impl AppState {
         }
     }
 
-    pub fn is_tier0_pin_locked(&self, token_hash: &str) -> bool {
-        self.tier0_pin_failures
-            .lock()
-            .unwrap()
-            .get(token_hash)
-            .copied()
-            .unwrap_or(0)
-            >= MAX_TIER0_PIN_FAILURES
-    }
-
-    pub fn record_tier0_pin_failure(&self, token_hash: &str) -> u32 {
-        let mut map = self.tier0_pin_failures.lock().unwrap();
-        if map.len() > 4096 {
-            map.retain(|_, count| *count >= MAX_TIER0_PIN_FAILURES);
-        }
-        let count = map.entry(token_hash.to_string()).or_insert(0);
-        *count = count.saturating_add(1);
-        *count
-    }
-
-    pub fn clear_tier0_pin_failures(&self, token_hash: &str) {
-        self.tier0_pin_failures.lock().unwrap().remove(token_hash);
-    }
-
     pub fn get_peer_clock_offset(&self, contact_id: &str) -> i64 {
-        self.peer_clock_offsets
-            .lock()
-            .unwrap()
-            .get(contact_id)
-            .copied()
-            .unwrap_or(0)
+        let mut map = self.peer_clock_offsets.lock().unwrap();
+        let now = Instant::now();
+        if map.len() > 1024 {
+            map.retain(|_, (_, recorded_at)| {
+                now.saturating_duration_since(*recorded_at) <= PEER_CLOCK_OFFSET_TTL
+            });
+        }
+        match map.get(contact_id).copied() {
+            Some((offset, recorded_at))
+                if now.saturating_duration_since(recorded_at) <= PEER_CLOCK_OFFSET_TTL =>
+            {
+                offset.clamp(-MAX_PEER_CLOCK_OFFSET_SECS, MAX_PEER_CLOCK_OFFSET_SECS)
+            }
+            Some(_) => {
+                map.remove(contact_id);
+                0
+            }
+            None => 0,
+        }
     }
 
-    pub fn set_peer_clock_offset(&self, contact_id: &str, offset_secs: i64) {
-        self.peer_clock_offsets
-            .lock()
-            .unwrap()
-            .insert(contact_id.to_string(), offset_secs);
+    pub fn set_peer_clock_offset(&self, contact_id: &str, offset_secs: i64) -> Result<(), String> {
+        self.set_peer_clock_offset_at(contact_id, offset_secs, Instant::now())
+    }
+
+    pub fn set_peer_clock_offset_at(
+        &self,
+        contact_id: &str,
+        offset_secs: i64,
+        recorded_at: Instant,
+    ) -> Result<(), String> {
+        let mut map = self.peer_clock_offsets.lock().unwrap();
+        if offset_secs.abs() > MAX_PEER_CLOCK_OFFSET_SECS {
+            map.remove(contact_id);
+            return Err(format!(
+                "peer clock skew {}s exceeds ±{}s safety bound",
+                offset_secs, MAX_PEER_CLOCK_OFFSET_SECS
+            ));
+        }
+        let now = Instant::now();
+        if map.len() > 1024 {
+            map.retain(|_, (_, ts)| now.saturating_duration_since(*ts) <= PEER_CLOCK_OFFSET_TTL);
+        }
+        map.insert(contact_id.to_string(), (offset_secs, recorded_at));
+        Ok(())
     }
 
     pub fn breaker_threshold(&self) -> i64 {
@@ -996,14 +1012,17 @@ async fn post_host_trace_usage(
     Json(body): Json<RecordTraceUsageRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     let host = require_host_auth(&plane.app, &headers).await?;
-    let agent_id_trimmed = body.agent_id.trim();
-    if !plane.app.host_rate_limiter.allow(&host.host_id)
-        || (!agent_id_trimmed.is_empty() && !plane.app.rate_limiter.allow(agent_id_trimmed))
-    {
+    if !plane.app.host_rate_limiter.allow(&host.host_id) {
         return Err(ApiError(ApoError::TooManyRequests(format!(
-            "rate limit exceeded for agent {} on host {}",
-            agent_id_trimmed, host.host_id
+            "rate limit exceeded for host {}",
+            host.host_id
         ))));
+    }
+    let agent_id_trimmed = body.agent_id.trim();
+    if agent_id_trimmed.is_empty() {
+        return Err(ApiError(ApoError::BadRequest(
+            "agent_id is required".to_string(),
+        )));
     }
     let session_secret = body
         .session_secret
@@ -1016,6 +1035,26 @@ async fn post_host_trace_usage(
             ))
         })?
         .to_string();
+
+    // Verify (host_id, agent_id, session_secret) BEFORE consuming the shared per-agent
+    // rate-limit bucket so a compromised untrusted_dev host cannot starve privileged_ops agents.
+    plane
+        .app
+        .db
+        .verify_host_agent_session(
+            host.host_id.clone(),
+            agent_id_trimmed.to_string(),
+            session_secret.clone(),
+        )
+        .await?;
+
+    if !plane.app.rate_limiter.allow(agent_id_trimmed) {
+        return Err(ApiError(ApoError::TooManyRequests(format!(
+            "rate limit exceeded for agent {} on host {}",
+            agent_id_trimmed, host.host_id
+        ))));
+    }
+
     let usage = TraceUsageInput {
         model: body.model,
         input_tokens: body.input_tokens,

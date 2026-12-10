@@ -66,6 +66,7 @@ async fn tier_acl_thread_acl_list_peers_taint_rate_limit_and_control_plane_isola
         outbox_backoff_base_ms: 1000,
         outbox_max_attempts: 10,
         trusted_proxy_ips: Vec::new(),
+        trust_loopback_tailscale_proxy: false,
         notifications: Default::default(),
         discovery: Default::default(),
         audit: Default::default(),

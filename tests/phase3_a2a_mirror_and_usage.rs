@@ -57,6 +57,7 @@ fn make_phase3_hub_config(
         outbox_backoff_base_ms: 1000,
         outbox_max_attempts: 10,
         trusted_proxy_ips: Vec::new(),
+        trust_loopback_tailscale_proxy: false,
         notifications: NotificationsConfig::default(),
         discovery,
         audit,

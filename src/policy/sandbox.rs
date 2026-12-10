@@ -355,7 +355,7 @@ pub async fn run_sandboxed_process(
         .take()
         .ok_or_else(|| ApoError::Internal(anyhow::anyhow!("missing child stderr")))?;
 
-    let run_fut = async move {
+    let run_fut = async {
         let stdout_task = tokio::spawn(async move {
             let mut buf = Vec::with_capacity(max_stdout_bytes.min(4096));
             let mut limited = (&mut stdout).take((max_stdout_bytes as u64).saturating_add(1));
@@ -386,8 +386,11 @@ pub async fn run_sandboxed_process(
             .map_err(|e| ApoError::Internal(anyhow::anyhow!("read child stdout: {}", e)))?;
 
         if stdout_res.len() > max_stdout_bytes {
-            kill_process_group(child_pid);
+            // Kill the process group BEFORE reaping so the PID cannot be recycled first,
+            // then reap and keep pg_guard disarmed.
+            pg_guard.kill_now();
             let _ = child.wait().await;
+            stderr_task.abort();
             return Err(ApoError::Internal(anyhow::anyhow!(
                 "stdout_limit_exceeded: output exceeded {} bytes cap",
                 max_stdout_bytes
@@ -398,6 +401,8 @@ pub async fn run_sandboxed_process(
             .wait()
             .await
             .map_err(|e| ApoError::Internal(anyhow::anyhow!("wait child: {}", e)))?;
+        // Child PID is now reaped; disarm immediately so no post-reap SIGKILL can hit a reused PID.
+        pg_guard.disarm();
         let stderr_bytes = stderr_task.await.unwrap_or_default();
 
         if !status.success() {
@@ -419,11 +424,17 @@ pub async fn run_sandboxed_process(
             Ok(stdout_res)
         }
         Ok(Err(e)) => {
-            pg_guard.kill_now();
+            if pg_guard.is_armed() {
+                pg_guard.kill_now();
+                let _ = child.wait().await;
+            }
             Err(e)
         }
         Err(_) => {
-            pg_guard.kill_now();
+            if pg_guard.is_armed() {
+                pg_guard.kill_now();
+                let _ = child.wait().await;
+            }
             Err(ApoError::ServiceUnavailable(format!(
                 "sandbox_timeout: command '{}' exceeded {}ms",
                 command,
@@ -441,6 +452,10 @@ struct ProcessGroupGuard {
 impl ProcessGroupGuard {
     fn new(pid: Option<u32>) -> Self {
         Self { pid, armed: true }
+    }
+
+    fn is_armed(&self) -> bool {
+        self.armed
     }
 
     fn disarm(&mut self) {

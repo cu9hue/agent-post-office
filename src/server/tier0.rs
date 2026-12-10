@@ -41,7 +41,17 @@ fn csrf_scope_for_reply() -> &'static str {
 pub(crate) async fn get_reply_link(
     State(plane): State<PlaneState>,
     Path(raw_token): Path<String>,
+    peer_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> Response {
+    let peer_ip = peer_info.map(|Extension(ConnectInfo(addr))| addr.ip());
+    if crate::server::federation::check_preauth_rate_limit(&plane.app, peer_ip).is_err() {
+        return html_security_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "<!DOCTYPE html><html><body><h1>Too Many Requests</h1><p>Please try again later.</p></body></html>"
+                .to_string(),
+        );
+    }
+
     let token_hash = sha256_hex(raw_token.as_bytes());
     let lookup = match plane.app.db.lookup_reply_token_readonly(token_hash.clone()).await {
         Ok(v) => v,
@@ -142,8 +152,9 @@ pub struct ReplyForm {
 }
 
 /// Atomic single-use `POST /reply/{token}` (RFC-0001 §7.1).
-/// Verifies CSRF token, verifies `Tailscale-User-Login` (from loopback/trusted proxy only)
-/// OR constant-time `pin_hash` (with brute-force lockout after 5 failures),
+/// Applies pre-auth IP/global rate limiting, verifies CSRF token, enforces persistent SQLite
+/// PIN lockout (5 failures), verifies `Tailscale-User-Login` (from explicitly configured
+/// `trust_loopback_tailscale_proxy` or `trusted_proxy_ips` only) OR constant-time `pin_hash`,
 /// atomically consumes `reply_tokens`, inserts a tainted `org_peer_human` reply, and wakes Alice's agent.
 pub(crate) async fn post_reply_link(
     State(plane): State<PlaneState>,
@@ -152,6 +163,15 @@ pub(crate) async fn post_reply_link(
     headers: HeaderMap,
     Form(form): Form<ReplyForm>,
 ) -> Response {
+    let peer_ip = peer_info.as_ref().map(|Extension(ConnectInfo(addr))| addr.ip());
+    if crate::server::federation::check_preauth_rate_limit(&plane.app, peer_ip).is_err() {
+        return html_security_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "<!DOCTYPE html><html><body><h1>Too Many Requests</h1><p>Please try again later.</p></body></html>"
+                .to_string(),
+        );
+    }
+
     let token_hash = sha256_hex(raw_token.as_bytes());
 
     if !verify_csrf_token(
@@ -164,15 +184,6 @@ pub(crate) async fn post_reply_link(
         return html_security_response(
             StatusCode::FORBIDDEN,
             "<!DOCTYPE html><html><body><h1>Forbidden</h1><p>Invalid or expired CSRF token.</p></body></html>"
-                .to_string(),
-        );
-    }
-
-    if plane.app.is_tier0_pin_locked(&token_hash) {
-        tracing::warn!(token_prefix = &token_hash[..12], "tier0 reply rejected: token locked after failed PIN attempts");
-        return html_security_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            "<!DOCTYPE html><html><body><h1>Too Many Attempts</h1><p>This reply link has been locked due to repeated failed verification attempts.</p></body></html>"
                 .to_string(),
         );
     }
@@ -198,6 +209,19 @@ pub(crate) async fn post_reply_link(
         );
     };
 
+    if rec.pin_failures >= crate::server::MAX_TIER0_PIN_FAILURES as i64 {
+        tracing::warn!(
+            token_prefix = &token_hash[..12],
+            pin_failures = rec.pin_failures,
+            "tier0 reply rejected: token locked after failed PIN attempts"
+        );
+        return html_security_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "<!DOCTYPE html><html><body><h1>Too Many Attempts</h1><p>This reply link has been locked due to repeated failed verification attempts.</p></body></html>"
+                .to_string(),
+        );
+    }
+
     let now = utc_now_rfc3339();
     if rec.consumed_at.is_some() || rec.expires_at.as_str() <= now.as_str() {
         return html_security_response(
@@ -217,17 +241,22 @@ pub(crate) async fn post_reply_link(
         );
     };
 
-    // Trust `Tailscale-User-Login` ONLY when delivered by a loopback reverse proxy (e.g. `tailscale serve`)
-    // or an explicitly configured `trusted_proxy_ips` address.
-    let from_trusted_proxy = peer_info.is_some_and(|Extension(ConnectInfo(addr))| {
-        let ip = addr.ip();
-        ip.is_loopback()
+    // Trust `Tailscale-User-Login` ONLY when delivered by an explicitly trusted reverse proxy:
+    // loopback when `trust_loopback_tailscale_proxy = true`, OR an explicitly configured
+    // `trusted_proxy_ips` address.
+    let from_trusted_proxy = peer_ip.is_some_and(|ip| {
+        (plane.app.config.trust_loopback_tailscale_proxy && ip.is_loopback())
             || plane
                 .app
                 .config
                 .trusted_proxy_ips
                 .iter()
-                .any(|allowed| allowed.trim() == ip.to_string())
+                .any(|allowed| {
+                    allowed
+                        .trim()
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|parsed| parsed == ip)
+                })
     });
 
     let ts_header = if from_trusted_proxy {
@@ -277,14 +306,19 @@ pub(crate) async fn post_reply_link(
 
     let Some(actor) = verified_actor else {
         if pin_attempted || expected_pin_hash.is_some() {
-            let failures = plane.app.record_tier0_pin_failure(&token_hash);
+            let failures = plane
+                .app
+                .db
+                .record_reply_token_pin_failure(token_hash.clone())
+                .await
+                .unwrap_or(rec.pin_failures.saturating_add(1));
             tracing::warn!(
                 contact_id = %rec.contact_id,
                 token_prefix = &token_hash[..12],
                 failures,
                 "tier0 identity verification failed"
             );
-            if failures >= crate::server::MAX_TIER0_PIN_FAILURES {
+            if failures >= crate::server::MAX_TIER0_PIN_FAILURES as i64 {
                 return html_security_response(
                     StatusCode::TOO_MANY_REQUESTS,
                     "<!DOCTYPE html><html><body><h1>Too Many Attempts</h1><p>This reply link has been locked due to repeated failed verification attempts.</p></body></html>"
@@ -304,8 +338,6 @@ pub(crate) async fn post_reply_link(
                 .to_string(),
         );
     };
-
-    plane.app.clear_tier0_pin_failures(&token_hash);
 
     let reply_body = form.reply.trim();
     if reply_body.is_empty() {
@@ -343,6 +375,11 @@ pub(crate) async fn post_reply_link(
                 html_escape(&scope),
                 html_escape(&reason)
             ),
+        ),
+        Err(crate::db::models::ApoError::TooManyRequests(_)) => html_security_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "<!DOCTYPE html><html><body><h1>Too Many Attempts</h1><p>This reply link has been locked due to repeated failed verification attempts.</p></body></html>"
+                .to_string(),
         ),
         Err(crate::db::models::ApoError::Conflict(_)) => html_security_response(
             StatusCode::GONE,

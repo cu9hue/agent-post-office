@@ -201,6 +201,62 @@ pub(crate) fn insert_trace_usage_in_tx(
 }
 
 impl Database {
+    /// Read-only verification that `(host_id, agent_id, session_secret)` is valid and the host
+    /// is active. Used before consuming per-agent rate-limit buckets so an untrusted host cannot
+    /// starve another host's agents.
+    pub async fn verify_host_agent_session(
+        &self,
+        host_id: String,
+        agent_id: String,
+        session_secret: String,
+    ) -> Result<(), ApoError> {
+        let agent_id = agent_id.trim().to_string();
+        if agent_id.is_empty() {
+            return Err(ApoError::BadRequest("agent_id is required".to_string()));
+        }
+        let session_secret = session_secret.trim().to_string();
+        if session_secret.is_empty() {
+            return Err(ApoError::Unauthorized(
+                "missing session_secret".to_string(),
+            ));
+        }
+
+        self.read(move |conn| {
+            let now = utc_now_rfc3339();
+            let sess_row: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT s.host_id, s.session_secret_hash
+                     FROM sessions s
+                     JOIN hosts h ON h.host_id = s.host_id
+                     WHERE s.agent_id = ?1
+                       AND h.revoked_at IS NULL
+                       AND (h.expires_at IS NULL OR h.expires_at > ?2)",
+                    params![agent_id, now],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+
+            let Some((sess_host_id, stored_secret_hash)) = sess_row else {
+                return Err(ApoError::Forbidden(
+                    "agent is not authorized to record usage for this trace".to_string(),
+                ));
+            };
+            if sess_host_id != host_id {
+                return Err(ApoError::Forbidden(
+                    "agent is not authorized to record usage for this trace".to_string(),
+                ));
+            }
+            let provided_hash = sha256_hex(session_secret.as_bytes());
+            if !constant_time_eq(&stored_secret_hash, &provided_hash) {
+                return Err(ApoError::Unauthorized(
+                    "invalid session_secret for agent_id".to_string(),
+                ));
+            }
+            Ok(())
+        })
+        .await
+    }
+
     /// Record token & cost usage correlated to `trace_id`, scoped to an authenticated host,
     /// verified `session_secret`, and verified agent participation in `trace_id` (and `message_id`).
     #[allow(clippy::too_many_arguments)]

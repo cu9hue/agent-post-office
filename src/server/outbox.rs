@@ -3,6 +3,10 @@ use crate::crypto::{
 };
 use crate::db::models::{ActionProposal, FederationEnvelope, Message, OutboxItem};
 use crate::db::phase2::BreakerDecision;
+use crate::server::audit_mirror::{
+    build_ssrf_safe_http_client, path_and_query_from_url, validate_mirror_webhook_url_with_opts,
+    SsrfClientError,
+};
 use crate::server::federation::{build_signed_federation_headers, FEDERATION_MEDIA_TYPE};
 use crate::server::AppState;
 use chrono::{DateTime, Duration, Utc};
@@ -50,11 +54,21 @@ pub fn spawn_outbox_dispatcher(
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let http = reqwest::Client::builder()
+        let http = match reqwest::Client::builder()
             .timeout(StdDuration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        {
+            Ok(client) => client,
+            Err(err) => {
+                tracing::error!(
+                    "outbox dispatcher failed to build hardened HTTP client (failing closed): {}",
+                    err
+                );
+                return;
+            }
+        };
 
         loop {
             process_due_outbox_batch(&app, &http).await;
@@ -124,7 +138,7 @@ pub async fn process_due_outbox_batch(app: &Arc<AppState>, http: &reqwest::Clien
 
 async fn dispatch_single_outbox_item(
     app: &Arc<AppState>,
-    http: &reqwest::Client,
+    _http: &reqwest::Client,
     item: OutboxItem,
     msg: Message,
     remote_reply_ref: Option<String>,
@@ -310,18 +324,150 @@ async fn dispatch_single_outbox_item(
         .effective_public_authority()
         .unwrap_or_else(|| normalize_public_authority(endpoint));
 
+    let allow_private = app.config.audit.allow_private_webhook_ips
+        || app.config.notifications.allow_private_webhook_ips;
     let target_url = format!("{}/v1/federation/inbox", endpoint.trim_end_matches('/'));
-    let path_and_query = url::Url::parse(&target_url)
-        .ok()
-        .map(|u| {
-            let mut pq = u.path().to_string();
-            if let Some(q) = u.query() {
-                pq.push('?');
-                pq.push_str(q);
+    let parsed_url = match validate_mirror_webhook_url_with_opts(&target_url, allow_private) {
+        Ok(u) => u,
+        Err(reason) => {
+            tracing::warn!(
+                contact_id = %item.contact_id,
+                outbox_id = %item.id,
+                "blocked unsafe federation outbox endpoint: {}",
+                reason
+            );
+            if let Err(e) = app
+                .db
+                .move_outbox_to_dlq(
+                    item.id.clone(),
+                    locked_until,
+                    item.message_id.clone(),
+                    item.contact_id.clone(),
+                    format!("contact_unsafe_endpoint: {}", reason),
+                    false,
+                    app.breaker_threshold(),
+                    app.breaker_open_secs(),
+                )
+                .await
+            {
+                tracing::warn!("move_outbox_to_dlq (unsafe_endpoint) failed for {}: {}", item.id, e);
             }
-            pq
-        })
-        .unwrap_or_else(|| "/v1/federation/inbox".to_string());
+            return;
+        }
+    };
+    let path_and_query = path_and_query_from_url(&parsed_url);
+
+    let next_attempt = item.attempt + 1;
+    let max_attempts = app.outbox_max_attempts();
+    let backoff_ms = compute_backoff_ms(next_attempt, app.outbox_backoff_base_ms());
+    let cb_threshold = app.breaker_threshold();
+    let cb_open_secs = app.breaker_open_secs();
+
+    let pinned_http = match build_ssrf_safe_http_client(
+        &parsed_url,
+        allow_private,
+        StdDuration::from_secs(10),
+        Some(&app.outbox_http),
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(SsrfClientError::Blocked(reason)) => {
+            tracing::warn!(
+                contact_id = %item.contact_id,
+                outbox_id = %item.id,
+                "blocked federation outbox DNS resolution: {}",
+                reason
+            );
+            if let Err(e) = app
+                .db
+                .move_outbox_to_dlq(
+                    item.id.clone(),
+                    locked_until,
+                    item.message_id.clone(),
+                    item.contact_id.clone(),
+                    format!("contact_blocked_resolved_ip: {}", reason),
+                    false,
+                    cb_threshold,
+                    cb_open_secs,
+                )
+                .await
+            {
+                tracing::warn!(
+                    "move_outbox_to_dlq (blocked_resolved_ip) failed for {}: {}",
+                    item.id,
+                    e
+                );
+            }
+            return;
+        }
+        Err(SsrfClientError::Build(reason)) => {
+            tracing::error!(
+                contact_id = %item.contact_id,
+                outbox_id = %item.id,
+                "failed to build pinned federation HTTP client (failing closed): {}",
+                reason
+            );
+            if let Err(e) = app
+                .db
+                .move_outbox_to_dlq(
+                    item.id.clone(),
+                    locked_until,
+                    item.message_id.clone(),
+                    item.contact_id.clone(),
+                    format!("outbox_client_build_error: {}", reason),
+                    false,
+                    cb_threshold,
+                    cb_open_secs,
+                )
+                .await
+            {
+                tracing::warn!(
+                    "move_outbox_to_dlq (client_build_error) failed for {}: {}",
+                    item.id,
+                    e
+                );
+            }
+            return;
+        }
+        Err(SsrfClientError::Dns(reason)) => {
+            if next_attempt >= max_attempts {
+                if let Err(e) = app
+                    .db
+                    .move_outbox_to_dlq(
+                        item.id.clone(),
+                        locked_until,
+                        item.message_id.clone(),
+                        item.contact_id.clone(),
+                        format!("max_attempts_dns_error: {}", reason),
+                        true,
+                        cb_threshold,
+                        cb_open_secs,
+                    )
+                    .await
+                {
+                    tracing::warn!("move_outbox_to_dlq (dns) failed for {}: {}", item.id, e);
+                }
+            } else if let Err(e) = app
+                .db
+                .schedule_outbox_retry(
+                    item.id.clone(),
+                    locked_until,
+                    item.message_id.clone(),
+                    item.contact_id.clone(),
+                    next_attempt,
+                    backoff_ms,
+                    format!("dns_error: {}", reason),
+                    cb_threshold,
+                    cb_open_secs,
+                )
+                .await
+            {
+                tracing::warn!("schedule_outbox_retry (dns) failed for {}: {}", item.id, e);
+            }
+            return;
+        }
+    };
 
     // Build FederationEnvelope from persisted message
     let structured_val: Option<Value> = msg
@@ -383,8 +529,8 @@ async fn dispatch_single_outbox_item(
         None,
     );
 
-    let mut req = http
-        .post(&target_url)
+    let mut req = pinned_http
+        .post(parsed_url)
         .header("content-type", FEDERATION_MEDIA_TYPE)
         .body(raw_body);
     for (k, v) in signed_headers {
@@ -416,12 +562,6 @@ async fn dispatch_single_outbox_item(
         }
         res = req.send() => res,
     };
-
-    let next_attempt = item.attempt + 1;
-    let max_attempts = app.outbox_max_attempts();
-    let backoff_ms = compute_backoff_ms(next_attempt, app.outbox_backoff_base_ms());
-    let cb_threshold = app.breaker_threshold();
-    let cb_open_secs = app.breaker_open_secs();
 
     match send_res {
         Ok(resp) => {
@@ -461,7 +601,36 @@ async fn dispatch_single_outbox_item(
                     if let Ok(peer_sys_time) = httpdate::parse_http_date(dh) {
                         let peer_dt: DateTime<Utc> = peer_sys_time.into();
                         let offset = (peer_dt - Utc::now()).num_seconds();
-                        app.set_peer_clock_offset(&item.contact_id, offset);
+                        if let Err(reason) = app.set_peer_clock_offset(&item.contact_id, offset) {
+                            tracing::warn!(
+                                contact_id = %item.contact_id,
+                                outbox_id = %item.id,
+                                offset_secs = offset,
+                                "rejecting peer clock skew beyond safety bound: {}",
+                                reason
+                            );
+                            if let Err(e) = app
+                                .db
+                                .move_outbox_to_dlq(
+                                    item.id.clone(),
+                                    locked_until,
+                                    item.message_id.clone(),
+                                    item.contact_id.clone(),
+                                    format!("clock_skew_out_of_bounds: {}", reason),
+                                    true,
+                                    cb_threshold,
+                                    cb_open_secs,
+                                )
+                                .await
+                            {
+                                tracing::warn!(
+                                    "move_outbox_to_dlq (clock_skew_out_of_bounds) failed for {}: {}",
+                                    item.id,
+                                    e
+                                );
+                            }
+                            return;
+                        }
                     }
                 }
                 if next_attempt >= max_attempts {

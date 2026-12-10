@@ -48,6 +48,7 @@ fn make_hub_config(dir: &Path, owner: &str, authority: &str, ctrl_token: &str) -
         outbox_backoff_base_ms: 1000,
         outbox_max_attempts: 10,
         trusted_proxy_ips: Vec::new(),
+        trust_loopback_tailscale_proxy: false,
         notifications: NotificationsConfig::default(),
         discovery: Default::default(),
         audit: Default::default(),

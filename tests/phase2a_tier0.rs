@@ -121,6 +121,7 @@ async fn tier0_zero_install_mint_gate_prefetch_safe_get_atomic_post_pin_fallback
         outbox_backoff_base_ms: 1000,
         outbox_max_attempts: 10,
         trusted_proxy_ips: Vec::new(),
+        trust_loopback_tailscale_proxy: true,
         notifications: NotificationsConfig::default(),
         discovery: Default::default(),
         audit: Default::default(),

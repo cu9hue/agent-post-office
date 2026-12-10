@@ -11,7 +11,7 @@ use crate::db::{
     insert_stream_event_in_tx, load_message, load_message_state, row_to_message,
     transition_state_cas_in_tx, Database,
 };
-use crate::policy::{format_address, parse_address, Tier};
+use crate::policy::{format_address, parse_address, validate_agent_id, validate_external_id, Tier};
 use chrono::{Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
@@ -421,7 +421,7 @@ impl Database {
         self.read(move |conn| {
             let rec: Option<ReplyTokenRecord> = conn
                 .query_row(
-                    "SELECT token_hash, message_id, thread_id, contact_id, expires_at, consumed_at
+                    "SELECT token_hash, message_id, thread_id, contact_id, expires_at, consumed_at, pin_failures
                      FROM reply_tokens
                      WHERE token_hash = ?1",
                     params![token_hash],
@@ -433,6 +433,7 @@ impl Database {
                             contact_id: r.get(3)?,
                             expires_at: r.get(4)?,
                             consumed_at: r.get(5)?,
+                            pin_failures: r.get(6)?,
                         })
                     },
                 )
@@ -442,6 +443,30 @@ impl Database {
             };
             let msg = load_message(conn, &rec.message_id)?;
             Ok(Some((rec, msg)))
+        })
+        .await
+    }
+
+    /// Persist a failed Tier 0 PIN verification attempt on `reply_tokens` so lockout survives restarts.
+    pub async fn record_reply_token_pin_failure(
+        &self,
+        token_hash: String,
+    ) -> Result<i64, ApoError> {
+        self.write_tx(move |conn| {
+            conn.execute(
+                "UPDATE reply_tokens
+                 SET pin_failures = pin_failures + 1
+                 WHERE token_hash = ?1 AND consumed_at IS NULL",
+                params![token_hash],
+            )?;
+            let count: Option<i64> = conn
+                .query_row(
+                    "SELECT pin_failures FROM reply_tokens WHERE token_hash = ?1",
+                    params![token_hash],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(count.unwrap_or(0))
         })
         .await
     }
@@ -462,7 +487,7 @@ impl Database {
 
             let rec: Option<ReplyTokenRecord> = conn
                 .query_row(
-                    "SELECT token_hash, message_id, thread_id, contact_id, expires_at, consumed_at
+                    "SELECT token_hash, message_id, thread_id, contact_id, expires_at, consumed_at, pin_failures
                      FROM reply_tokens
                      WHERE token_hash = ?1",
                     params![token_hash],
@@ -474,6 +499,7 @@ impl Database {
                             contact_id: r.get(3)?,
                             expires_at: r.get(4)?,
                             consumed_at: r.get(5)?,
+                            pin_failures: r.get(6)?,
                         })
                     },
                 )
@@ -481,6 +507,13 @@ impl Database {
             let Some(rec) = rec else {
                 return Err(ApoError::NotFound("reply token not found".to_string()));
             };
+
+            let max_pin_failures = crate::server::MAX_TIER0_PIN_FAILURES as i64;
+            if rec.pin_failures >= max_pin_failures {
+                return Err(ApoError::TooManyRequests(
+                    "reply token locked due to repeated failed verification attempts".to_string(),
+                ));
+            }
 
             let orig = load_message(conn, &rec.message_id)?;
             let mut halt_scopes = vec![
@@ -501,9 +534,12 @@ impl Database {
 
             let consumed = conn.execute(
                 "UPDATE reply_tokens
-                 SET consumed_at = ?1
-                 WHERE token_hash = ?2 AND consumed_at IS NULL AND expires_at > ?1",
-                params![now, token_hash],
+                 SET consumed_at = ?1, pin_failures = 0
+                 WHERE token_hash = ?2
+                   AND consumed_at IS NULL
+                   AND expires_at > ?1
+                   AND pin_failures < ?3",
+                params![now, token_hash, max_pin_failures],
             )?;
             if consumed == 0 {
                 return Err(ApoError::Conflict(
@@ -756,12 +792,47 @@ impl Database {
             .max_thread_turns_ceiling
             .map(|c| c.min(hub_limits.max_turn_count))
             .unwrap_or(hub_limits.max_turn_count);
+        let normalized_remote_msg_id = envelope.remote_msg_id.trim().to_string();
+        validate_external_id(&normalized_remote_msg_id, "remote_msg_id")?;
+
         let normalized_remote_thread_id: Option<String> = envelope
             .remote_thread_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(String::from);
+        if let Some(ref rtid) = normalized_remote_thread_id {
+            validate_external_id(rtid, "remote_thread_id")?;
+        }
+
+        let validated_trace_id: Option<String> = envelope
+            .trace_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        if let Some(ref tid) = validated_trace_id {
+            validate_external_id(tid, "trace_id")?;
+        }
+
+        if let Some(hname) = envelope
+            .handler_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            validate_agent_id(hname)?;
+        }
+
+        let raw_from = envelope.from_addr.trim();
+        let from_local_part = if raw_from.contains('@') {
+            let (agent, _) = parse_address(raw_from, &verified_sender)?;
+            agent
+        } else {
+            raw_from.to_string()
+        };
+        validate_agent_id(&from_local_part)?;
+        let validated_from_addr = format_address(&from_local_part, &verified_sender);
 
         self.write_tx_emitting(move |conn| {
             let now_dt = Utc::now();
@@ -907,12 +978,7 @@ impl Database {
                 None
             };
 
-            let from_addr = if envelope.from_addr.contains('@') {
-                let (agent, _) = parse_address(&envelope.from_addr, &verified_sender)?;
-                format_address(&agent, &verified_sender)
-            } else {
-                format_address(&envelope.from_addr, &verified_sender)
-            };
+            let from_addr = validated_from_addr.clone();
 
             // Only route directly to a local agent inbox if the parent was outbound from a real
             // local agent session (never synthetic senders like human@, fast_lane@, proposal_runner@).
@@ -1017,10 +1083,8 @@ impl Database {
             };
 
             let msg_id = generate_id("msg");
-            let trace_id = envelope
-                .trace_id
+            let trace_id = validated_trace_id
                 .clone()
-                .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| generate_id("trc"));
             let ttl_secs = envelope.ttl_seconds.unwrap_or(default_ttl_secs);
             let expires_at = compute_expiry_rfc3339(now_dt, ttl_secs);

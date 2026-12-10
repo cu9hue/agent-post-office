@@ -1,6 +1,9 @@
 use crate::crypto::normalize_public_authority;
 use crate::db::models::{ApoError, ContactPeerInfo, Host, TraceUsageInput};
-use crate::policy::{frame_untrusted_message, parse_address, Tier};
+use crate::policy::{
+    frame_untrusted_message, parse_address, sanitize_display_name,
+    sanitize_remote_fast_lane_handlers, Tier,
+};
 use crate::server::ui::dispatch_approval_webhook;
 use crate::server::AppState;
 use serde::{Deserialize, Serialize};
@@ -331,14 +334,22 @@ async fn handle_tool_call(
                 Ok(t) => t,
                 Err(e) => return JsonRpcResponse::from_apo_error(id, e),
             };
+            let is_clean_privileged =
+                caller_tier == Tier::PrivilegedOps && !session.tainted;
             let can_send_external = caller_tier.can_send_external_by_default() && !session.tainted;
             let contacts_cfg = state.load_contacts().await;
             let mut allowed_contacts = Vec::new();
             for (cid, entry) in contacts_cfg.contacts {
+                // Never echo raw/untrusted contact display_name text unframed to clean privileged_ops.
+                let safe_display_name = if is_clean_privileged {
+                    cid.clone()
+                } else {
+                    sanitize_display_name(entry.display_name.as_deref().unwrap_or(&cid), &cid)
+                };
                 if entry.is_zero_install() {
                     allowed_contacts.push(ContactPeerInfo {
                         contact_id: cid.clone(),
-                        display_name: entry.display_name.clone().unwrap_or_else(|| cid.clone()),
+                        display_name: safe_display_name,
                         kind: "zero_install".to_string(),
                         trust_tier: entry.effective_trust_tier().to_string(),
                         requires_approval: !can_send_external,
@@ -347,11 +358,13 @@ async fn handle_tool_call(
                 } else if can_send_external {
                     allowed_contacts.push(ContactPeerInfo {
                         contact_id: cid.clone(),
-                        display_name: entry.display_name.clone().unwrap_or_else(|| cid.clone()),
+                        display_name: safe_display_name,
                         kind: "federated".to_string(),
                         trust_tier: entry.effective_trust_tier().to_string(),
                         requires_approval: false,
-                        remote_fast_lane_handlers: entry.remote_fast_lane_handlers.clone(),
+                        remote_fast_lane_handlers: sanitize_remote_fast_lane_handlers(
+                            &entry.remote_fast_lane_handlers,
+                        ),
                     });
                 }
             }
@@ -736,7 +749,14 @@ async fn handle_tool_call(
                         json!({
                             "content": [{ "type": "text", "text": framed_blocks.join("\n\n") }],
                             "structuredContent": {
-                                "thread": thread,
+                                "thread": {
+                                    "thread_id": thread.thread_id,
+                                    "origin_owner": thread.origin_owner,
+                                    "tainted": thread.tainted,
+                                    "turn_count": thread.turn_count,
+                                    "next_thread_seq": thread.next_thread_seq,
+                                    "created_at": thread.created_at,
+                                },
                                 "messages": items,
                                 "session_tainted": session_tainted,
                             },

@@ -54,6 +54,7 @@ async fn e2e_two_agent_messaging_sse_replay_resync_halt_and_jsonrpc_compliance()
         outbox_backoff_base_ms: 1000,
         outbox_max_attempts: 10,
         trusted_proxy_ips: Vec::new(),
+        trust_loopback_tailscale_proxy: false,
         notifications: Default::default(),
         discovery: Default::default(),
         audit: Default::default(),

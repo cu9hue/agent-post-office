@@ -11,7 +11,10 @@ use apo::crypto::{
 use apo::db::Database;
 use apo::hooks::antigravity::handle_antigravity_hook;
 use apo::hooks::claude::handle_claude_hook;
-use apo::policy::Tier;
+use apo::policy::{
+    sanitize_display_name, validate_agent_id, Tier, MAX_REMOTE_FAST_LANE_HANDLERS,
+};
+use apo::server::audit_mirror::validate_mirror_webhook_url_with_opts;
 use apo::server::control_client::{unix_control_request, unix_control_sse};
 use apo::server::start_server;
 use apo::watch::client::watch_ping;
@@ -69,7 +72,10 @@ enum Commands {
         #[arg(long)]
         hub: String,
         #[arg(long)]
-        token: String,
+        token: Option<String>,
+        /// Read host enrollment token from stdin (avoids exposing secrets in process listings)
+        #[arg(long)]
+        token_stdin: bool,
         #[arg(long)]
         public_authority: Option<String>,
         #[arg(long)]
@@ -275,6 +281,9 @@ struct ContactAddArgs {
     tailscale_login: Option<String>,
     #[arg(long)]
     pin: Option<String>,
+    /// Read verification PIN from stdin (avoids exposing secrets in process listings)
+    #[arg(long)]
+    pin_stdin: bool,
     #[arg(long)]
     pin_hash: Option<String>,
     #[arg(long)]
@@ -399,6 +408,7 @@ async fn run_async(cmd: Commands) -> Result<()> {
         Commands::Install {
             hub,
             token,
+            token_stdin,
             public_authority,
             config_dir,
             skip_service,
@@ -408,6 +418,7 @@ async fn run_async(cmd: Commands) -> Result<()> {
         } => cmd_install(
             hub,
             token,
+            token_stdin,
             public_authority,
             config_dir,
             skip_service,
@@ -447,14 +458,20 @@ async fn run_async(cmd: Commands) -> Result<()> {
             data_dir,
             hub_url,
             control_token,
-        } => cmd_halt(scope, reason, data_dir, hub_url, control_token).await,
+        } => {
+            warn_if_cli_control_token(&control_token);
+            cmd_halt(scope, reason, data_dir, hub_url, control_token).await
+        }
 
         Commands::Resume {
             scope,
             data_dir,
             hub_url,
             control_token,
-        } => cmd_resume(scope, data_dir, hub_url, control_token).await,
+        } => {
+            warn_if_cli_control_token(&control_token);
+            cmd_resume(scope, data_dir, hub_url, control_token).await
+        }
 
         Commands::Trace {
             msg_id,
@@ -462,7 +479,10 @@ async fn run_async(cmd: Commands) -> Result<()> {
             hub_url,
             control_token,
             json,
-        } => cmd_trace(msg_id, data_dir, hub_url, control_token, json).await,
+        } => {
+            warn_if_cli_control_token(&control_token);
+            cmd_trace(msg_id, data_dir, hub_url, control_token, json).await
+        }
 
         Commands::Tail {
             host,
@@ -471,7 +491,10 @@ async fn run_async(cmd: Commands) -> Result<()> {
             config,
             hub_url,
             control_token,
-        } => cmd_tail(host, last_event_id, data_dir, config, hub_url, control_token).await,
+        } => {
+            warn_if_cli_control_token(&control_token);
+            cmd_tail(host, last_event_id, data_dir, config, hub_url, control_token).await
+        }
 
         Commands::Audit { action } => match action {
             AuditCommands::Verify {
@@ -497,7 +520,10 @@ async fn run_async(cmd: Commands) -> Result<()> {
             data_dir,
             hub_url,
             control_token,
-        } => cmd_approvals(status, json, data_dir, hub_url, control_token).await,
+        } => {
+            warn_if_cli_control_token(&control_token);
+            cmd_approvals(status, json, data_dir, hub_url, control_token).await
+        }
 
         Commands::Approve {
             id,
@@ -507,7 +533,10 @@ async fn run_async(cmd: Commands) -> Result<()> {
             data_dir,
             hub_url,
             control_token,
-        } => cmd_approve(id, reply, note, json, data_dir, hub_url, control_token).await,
+        } => {
+            warn_if_cli_control_token(&control_token);
+            cmd_approve(id, reply, note, json, data_dir, hub_url, control_token).await
+        }
 
         Commands::Reject {
             id,
@@ -516,7 +545,10 @@ async fn run_async(cmd: Commands) -> Result<()> {
             data_dir,
             hub_url,
             control_token,
-        } => cmd_reject(id, note, json, data_dir, hub_url, control_token).await,
+        } => {
+            warn_if_cli_control_token(&control_token);
+            cmd_reject(id, note, json, data_dir, hub_url, control_token).await
+        }
 
         Commands::Hook { .. } => unreachable!("handled in sync fast path"),
     }
@@ -592,6 +624,7 @@ fn cmd_init(
         outbox_backoff_base_ms: 1000,
         outbox_max_attempts: 10,
         trusted_proxy_ips: Vec::new(),
+        trust_loopback_tailscale_proxy: false,
         notifications: NotificationsConfig::default(),
         discovery: DiscoveryConfig::default(),
         audit: AuditMirrorConfig::default(),
@@ -648,10 +681,59 @@ fn cmd_enroll(
     Ok(())
 }
 
+fn warn_if_cli_control_token(control_token: &Option<String>) {
+    if control_token.is_some() {
+        eprintln!(
+            "warning: passing --control-token on the command line exposes secrets in process listings (ps); prefer APO_CONTROL_TOKEN or local control.sock"
+        );
+    }
+}
+
+fn read_secret_from_stdin(label: &str) -> Result<String> {
+    let mut buf = String::new();
+    std::io::stdin()
+        .read_to_string(&mut buf)
+        .with_context(|| format!("read {} from stdin", label))?;
+    let trimmed = buf.trim_end_matches(&['\r', '\n'][..]).trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("empty {} read from stdin", label));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn resolve_install_token(token: Option<String>, token_stdin: bool) -> Result<String> {
+    if token.is_some() && token_stdin {
+        return Err(anyhow!("cannot pass both --token and --token-stdin"));
+    }
+    if token_stdin {
+        return read_secret_from_stdin("host token");
+    }
+    if let Some(t) = token {
+        eprintln!(
+            "warning: passing --token on the command line exposes secrets in process listings (ps); prefer --token-stdin or APO_HOST_TOKEN"
+        );
+        let trimmed = t.trim();
+        if trimmed.is_empty() {
+            return Err(anyhow!("--token must not be empty"));
+        }
+        return Ok(trimmed.to_string());
+    }
+    if let Ok(env_tok) = std::env::var("APO_HOST_TOKEN") {
+        let trimmed = env_tok.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    Err(anyhow!(
+        "missing host enrollment token: pass --token-stdin, set APO_HOST_TOKEN, or pass --token"
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn cmd_install(
     hub: String,
-    token: String,
+    token: Option<String>,
+    token_stdin: bool,
     public_authority: Option<String>,
     config_dir: Option<PathBuf>,
     skip_service: bool,
@@ -659,6 +741,7 @@ async fn cmd_install(
     skip_notifier: bool,
     skip_doctor: bool,
 ) -> Result<()> {
+    let token = resolve_install_token(token, token_stdin)?;
     let apo_home = config_dir.unwrap_or_else(default_apo_home);
     let user_home = std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -1428,6 +1511,7 @@ fn cmd_contact_add(args: ContactAddArgs) -> Result<()> {
         zero_install,
         tailscale_login,
         pin,
+        pin_stdin,
         pin_hash,
         endpoint,
         public_authority,
@@ -1445,6 +1529,41 @@ fn cmd_contact_add(args: ContactAddArgs) -> Result<()> {
     let contacts_path = cfg.contacts_file_path();
     let mut contacts_cfg = ContactsConfig::load(&contacts_path)?;
 
+    if pin.is_some() && pin_stdin {
+        return Err(anyhow!("cannot pass both --pin and --pin-stdin"));
+    }
+    if (pin.is_some() || pin_stdin) && pin_hash.is_some() {
+        return Err(anyhow!(
+            "cannot combine --pin or --pin-stdin with --pin-hash"
+        ));
+    }
+
+    let allow_private =
+        cfg.audit.allow_private_webhook_ips || cfg.notifications.allow_private_webhook_ips;
+
+    let validate_handler_list = |handlers: &[String], label: &str| -> Result<Vec<String>> {
+        if handlers.len() > MAX_REMOTE_FAST_LANE_HANDLERS {
+            return Err(anyhow!(
+                "{} exceeds maximum of {} handlers",
+                label,
+                MAX_REMOTE_FAST_LANE_HANDLERS
+            ));
+        }
+        let mut out = Vec::with_capacity(handlers.len());
+        for h in handlers {
+            let trimmed = h.trim();
+            validate_agent_id(trimmed)
+                .map_err(|e| anyhow!("invalid {} entry '{}': {}", label, trimmed, e))?;
+            if !out.iter().any(|x| x == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+        Ok(out)
+    };
+
+    let validated_inbound_handlers =
+        validate_handler_list(&fast_lane_handlers, "fast_lane_handler")?;
+
     let (cid, entry) = if let Some(card_path) = from_card {
         let raw = std::fs::read_to_string(&card_path)
             .with_context(|| format!("read contact card {}", card_path.display()))?;
@@ -1456,13 +1575,26 @@ fn cmd_contact_add(args: ContactAddArgs) -> Result<()> {
             )
         })?;
         let cid = contact_id_arg.unwrap_or_else(|| card.contact_id.clone());
+        validate_agent_id(&cid).map_err(|e| anyhow!("invalid contact_id '{}': {}", cid, e))?;
+
+        let resolved_endpoint = endpoint.or(Some(card.endpoint));
+        if let Some(ref ep) = resolved_endpoint {
+            validate_mirror_webhook_url_with_opts(ep, allow_private)
+                .map_err(|reason| anyhow!("unsafe contact endpoint '{}': {}", ep, reason))?;
+        }
+
+        let validated_remote_handlers =
+            validate_handler_list(&card.fast_lane_handlers, "card.fast_lane_handlers")?;
+        let raw_display_name = display_name.unwrap_or(card.display_name);
+        let safe_display_name = sanitize_display_name(&raw_display_name, &cid);
+
         let entry = ContactEntry {
             contact_id: Some(cid.clone()),
             kind: Some(ContactKind::Federated),
-            display_name: display_name.or(Some(card.display_name)),
+            display_name: Some(safe_display_name),
             tailscale_login: None,
             pin_hash: None,
-            endpoint: endpoint.or(Some(card.endpoint)),
+            endpoint: resolved_endpoint,
             public_authority: public_authority.or(Some(card.public_authority)),
             trust_tier: trust_tier.or_else(|| Some("org_peer".to_string())),
             keys: card.keys,
@@ -1470,14 +1602,37 @@ fn cmd_contact_add(args: ContactAddArgs) -> Result<()> {
             max_hops_ceiling,
             max_thread_turns_ceiling,
             // Never auto-authorize a remote peer's self-declared handlers for inbound execution!
-            allowed_inbound_fast_lane_handlers: fast_lane_handlers,
-            remote_fast_lane_handlers: card.fast_lane_handlers,
+            allowed_inbound_fast_lane_handlers: validated_inbound_handlers,
+            remote_fast_lane_handlers: validated_remote_handlers,
         };
         (cid, entry)
     } else {
         let cid = contact_id_arg
             .ok_or_else(|| anyhow!("contact_id is required unless --from-card is provided"))?;
-        let computed_pin_hash = pin_hash.or_else(|| pin.map(|p| sha256_hex(p.as_bytes())));
+        validate_agent_id(&cid).map_err(|e| anyhow!("invalid contact_id '{}': {}", cid, e))?;
+
+        let computed_pin_hash = if pin_stdin {
+            let p = read_secret_from_stdin("PIN")?;
+            Some(sha256_hex(p.as_bytes()))
+        } else if let Some(p) = pin {
+            eprintln!(
+                "warning: passing --pin on the command line exposes secrets in process listings (ps); prefer --pin-stdin or --pin-hash"
+            );
+            if p.is_empty() {
+                return Err(anyhow!("--pin must not be empty"));
+            }
+            Some(sha256_hex(p.as_bytes()))
+        } else {
+            pin_hash
+        };
+
+        if let Some(ref ep) = endpoint {
+            if !ep.trim().is_empty() {
+                validate_mirror_webhook_url_with_opts(ep, allow_private)
+                    .map_err(|reason| anyhow!("unsafe contact endpoint '{}': {}", ep, reason))?;
+            }
+        }
+
         let kind = if zero_install || endpoint.is_none() {
             ContactKind::ZeroInstall
         } else {
@@ -1491,10 +1646,12 @@ fn cmd_contact_add(args: ContactAddArgs) -> Result<()> {
                 valid_until,
             });
         }
+        let safe_display_name =
+            sanitize_display_name(display_name.as_deref().unwrap_or(&cid), &cid);
         let entry = ContactEntry {
             contact_id: Some(cid.clone()),
             kind: Some(kind.clone()),
-            display_name: display_name.or_else(|| Some(cid.clone())),
+            display_name: Some(safe_display_name),
             tailscale_login,
             pin_hash: computed_pin_hash,
             endpoint,
@@ -1510,7 +1667,7 @@ fn cmd_contact_add(args: ContactAddArgs) -> Result<()> {
             rate_limit,
             max_hops_ceiling,
             max_thread_turns_ceiling,
-            allowed_inbound_fast_lane_handlers: fast_lane_handlers,
+            allowed_inbound_fast_lane_handlers: validated_inbound_handlers,
             remote_fast_lane_handlers: Vec::new(),
         };
         (cid, entry)

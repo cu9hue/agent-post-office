@@ -140,7 +140,8 @@ CREATE TABLE IF NOT EXISTS reply_tokens (
     thread_id           TEXT NOT NULL REFERENCES threads(thread_id),
     contact_id          TEXT NOT NULL,
     expires_at          TEXT NOT NULL,
-    consumed_at         TEXT
+    consumed_at         TEXT,
+    pin_failures        INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS circuit_breakers (
@@ -258,10 +259,27 @@ pub fn configure_pragmas(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Additive migration: ensure `reply_tokens.pin_failures` exists on databases created before
+/// persistent Tier 0 PIN lockout was added.
+fn ensure_reply_tokens_pin_failures_column(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(reply_tokens)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if !cols.iter().any(|c| c == "pin_failures") {
+        conn.execute(
+            "ALTER TABLE reply_tokens ADD COLUMN pin_failures INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 /// Initialize database schema and enable WAL mode once on the writer connection.
 pub fn init_schema(conn: &Connection) -> Result<()> {
     configure_pragmas(conn)?;
     conn.execute_batch("PRAGMA journal_mode = WAL;")?;
     conn.execute_batch(SCHEMA_SQL)?;
+    ensure_reply_tokens_pin_failures_column(conn)?;
     Ok(())
 }
