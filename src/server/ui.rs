@@ -791,7 +791,7 @@ pub fn validate_webhook_url(raw: &str) -> Result<url::Url, String> {
     Ok(parsed)
 }
 
-fn is_blocked_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_blocked_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             v4.is_link_local()       // 169.254.0.0/16 (includes AWS/GCP metadata 169.254.169.254)

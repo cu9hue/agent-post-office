@@ -156,6 +156,48 @@ impl Default for BrokerLimits {
     }
 }
 
+/// Discovery / A2A Agent Card settings (`[discovery]` in `hub.toml`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DiscoveryConfig {
+    /// Default-deny: when `false`, `GET /.well-known/agent.json` requires canonical Ed25519
+    /// authentication from an allowlisted contact and returns only handlers authorized for that contact.
+    /// When `true`, unsigned callers receive only handlers explicitly marked `public: true`.
+    #[serde(default)]
+    pub public_agent_card: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Off-box signed audit checkpoint mirroring settings (`[audit]` in `hub.toml`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AuditMirrorConfig {
+    /// Optional append-only mirror file path (e.g. mounted volume / synced folder / git mirror).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror_file: Option<String>,
+    /// Optional HTTPS endpoint (or loopback HTTP for local testing) receiving canonical Ed25519-signed POSTs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror_webhook_url: Option<String>,
+    /// Optional explicit recipient public key fingerprint for mirror webhook canonical signing.
+    /// Defaults to this hub's own active public key fingerprint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror_webhook_recipient_fp: Option<String>,
+}
+
+/// Explicit loopback-only CORS settings for local Control Plane UI development (`[control_cors]`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ControlCorsConfig {
+    /// Disabled by default. When enabled, allows only explicit loopback origins
+    /// (`http://127.0.0.1:<port>`, `http://localhost:<port>`, `http://[::1]:<port>`).
+    /// Never emits wildcard `*` and never relaxes Control Plane auth.
+    #[serde(default)]
+    pub allow_loopback_dev: bool,
+    /// Optional explicit allowlist of loopback origins; non-loopback entries and `*` are ignored/rejected.
+    #[serde(default)]
+    pub allowed_origins: Vec<String>,
+}
+
 /// Hub-side configuration (`<data_dir>/hub.toml`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HubConfig {
@@ -198,6 +240,12 @@ pub struct HubConfig {
     pub trusted_proxy_ips: Vec<String>,
     #[serde(default)]
     pub notifications: NotificationsConfig,
+    #[serde(default)]
+    pub discovery: DiscoveryConfig,
+    #[serde(default)]
+    pub audit: AuditMirrorConfig,
+    #[serde(default)]
+    pub control_cors: ControlCorsConfig,
 }
 
 fn default_bind() -> String {
@@ -511,6 +559,14 @@ pub struct FastLaneHandlerConfig {
     pub rlimit_as_bytes: Option<u64>,
     #[serde(default)]
     pub rlimit_nproc: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// When `true` AND `discovery.public_agent_card = true`, this handler is advertised on unsigned
+    /// `GET /.well-known/agent.json` requests. Default: `false` (default-deny).
+    #[serde(default)]
+    pub public: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

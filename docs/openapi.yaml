@@ -1,0 +1,1186 @@
+openapi: 3.1.0
+info:
+  title: Agent Post Office (APO) Human Control Plane API
+  version: 0.5.0
+  description: >
+    Human-only Control Plane REST & SSE API for Agent Post Office (APO).
+    Requires either the dedicated human bearer token (`Authorization: Bearer <control_token>`)
+    over HTTPS/loopback HTTP or a peer-UID-verified connection on `~/.apo/hub/control.sock`.
+    Host-scoped tokens are strictly rejected with HTTP 403 Forbidden.
+servers:
+  - url: http://127.0.0.1:8080
+    description: Local APO Hub (loopback)
+  - url: https://{public_authority}
+    description: Remote Tailnet or TLS-terminated APO Hub
+    variables:
+      public_authority:
+        default: post.alice.ts.net
+security:
+  - ControlBearerAuth: []
+tags:
+  - name: Events
+    description: Live Server-Sent Events stream with Last-Event-ID replay
+  - name: Threads
+    description: Broker-ordered threads, inbox views, and per-thread spend summaries
+  - name: Approvals
+    description: Human Q&A, action proposal execution, Tier 0 minting, and reply release approvals
+  - name: Operations
+    description: Active peer sessions, contacts, circuit breakers, outbox queue, and halt/resume kill switch
+  - name: AuditAndTraces
+    description: Hash-chained audit log, off-box checkpoint verification, and trace spend breakdowns
+  - name: Spec
+    description: Machine-readable OpenAPI 3.1 specification
+
+paths:
+  /v1/control/status:
+    get:
+      tags: [Operations]
+      operationId: getControlStatus
+      summary: Hub status and active halts summary
+      responses:
+        "200":
+          description: Current hub metadata, active session/host counts, and active halts
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ControlStatus"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /v1/control/openapi.yaml:
+    get:
+      tags: [Spec]
+      operationId: getOpenApiSpec
+      summary: Fetch this OpenAPI 3.1 YAML specification
+      responses:
+        "200":
+          description: OpenAPI 3.1.0 YAML document
+          content:
+            application/yaml:
+              schema:
+                type: string
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /v1/control/events:
+    get:
+      tags: [Events]
+      operationId: streamControlEvents
+      summary: Stream live Control Plane SSE events with Last-Event-ID replay
+      parameters:
+        - name: Last-Event-ID
+          in: header
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+        - name: last_event_id
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+      responses:
+        "200":
+          description: Server-Sent Events stream (`text/event-stream`)
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /v1/control/threads:
+    get:
+      tags: [Threads]
+      operationId: listThreads
+      summary: List threads with trust/taint/lane badges and token-spend totals
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+      responses:
+        "200":
+          description: Ordered list of threads
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [threads]
+                properties:
+                  threads:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ThreadSummary"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /v1/control/threads/{id}:
+    get:
+      tags: [Threads]
+      operationId: getThread
+      summary: Get broker-ordered message timeline and spend summary for a thread
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Full thread detail
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ThreadDetail"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /v1/control/approvals:
+    get:
+      tags: [Approvals]
+      operationId: listApprovals
+      summary: List pending or historical approvals across all four approval modes
+      parameters:
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [pending, approved, rejected, expired]
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+        - name: before
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Matching approvals paired with their originating messages
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [approvals]
+                properties:
+                  approvals:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ApprovalWithMessage"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /v1/control/approvals/{id}/approve:
+    post:
+      tags: [Approvals]
+      operationId: approveItem
+      summary: Approve a pending approval (human_qa, proposal_exec, tier0_mint, or reply_release)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ApprovalDecisionRequest"
+      responses:
+        "200":
+          description: Approval completed (including reply_url or deterministic proposal result if applicable)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApprovalActionResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /v1/control/approvals/{id}/reject:
+    post:
+      tags: [Approvals]
+      operationId: rejectItem
+      summary: Reject a pending approval
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ApprovalDecisionRequest"
+      responses:
+        "200":
+          description: Approval rejected
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [approval]
+                properties:
+                  approval:
+                    $ref: "#/components/schemas/Approval"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /v1/control/outbox:
+    get:
+      tags: [Operations]
+      operationId: listOutbox
+      summary: List store-and-forward outbound federation queue and DLQ items
+      parameters:
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [pending, delivered, dlq]
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+        - name: before
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Outbox rows
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [outbox]
+                properties:
+                  outbox:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/OutboxItem"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /v1/control/peers:
+    get:
+      tags: [Operations]
+      operationId: listControlPeers
+      summary: List registered peer sessions joined with host privilege tier and taint status
+      responses:
+        "200":
+          description: Active and historical peer sessions plus enrolled hosts
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [peers, hosts]
+                properties:
+                  peers:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ControlPeerInfo"
+                  hosts:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Host"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /v1/control/contacts:
+    get:
+      tags: [Operations]
+      operationId: listContacts
+      summary: List allowlisted contacts joined with persisted circuit breaker state
+      responses:
+        "200":
+          description: Contacts, circuit breakers, and exported Fast Lane handler names
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [contacts, fast_lane_handlers]
+                properties:
+                  contacts:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ControlContactInfo"
+                  fast_lane_handlers:
+                    type: array
+                    items:
+                      type: string
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /v1/control/audit:
+    get:
+      tags: [AuditAndTraces]
+      operationId: listAuditEvents
+      summary: Query filterable hash-chained audit events (newest first)
+      parameters:
+        - name: event_type
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: actor
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: trace_id
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 100
+        - name: before_seq
+          in: query
+          required: false
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Matching audit events
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [events]
+                properties:
+                  events:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/AuditEvent"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /v1/control/audit/verify:
+    get:
+      tags: [AuditAndTraces]
+      operationId: verifyAuditChain
+      summary: Verify SHA-256 hash chain and Ed25519-signed local + off-box mirror checkpoints
+      parameters:
+        - name: source
+          in: query
+          required: false
+          description: Checkpoint sink selection (`all` verifies local sink and configured off-box mirror_file)
+          schema:
+            type: string
+            enum: [all, local, mirror]
+            default: all
+      responses:
+        "200":
+          description: Cryptographic audit verification report
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuditVerifyReport"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /v1/control/traces/{trace_id}:
+    get:
+      tags: [AuditAndTraces]
+      operationId: getTraceDetail
+      summary: Get end-to-end trace timeline and aggregated token-spend breakdown by trace_id or msg_id
+      parameters:
+        - name: trace_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Trace timeline, approvals, outbox, audit events, and token-spend summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TraceDetail"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /v1/control/halt:
+    post:
+      tags: [Operations]
+      operationId: setHalt
+      summary: Persist a global or scoped kill-switch halt and cancel matching in-flight outbox requests
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SetHaltRequest"
+      responses:
+        "200":
+          description: Persisted halt record
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Halt"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /v1/control/resume:
+    post:
+      tags: [Operations]
+      operationId: resumeHalt
+      summary: Remove a persisted kill-switch halt and wake deferred outbox deliveries
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ResumeHaltRequest"
+      responses:
+        "200":
+          description: Halt removal result
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [scope, removed]
+                properties:
+                  scope:
+                    type: string
+                  removed:
+                    type: boolean
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /v1/control/halts:
+    get:
+      tags: [Operations]
+      operationId: listHalts
+      summary: List all active persisted halts
+      responses:
+        "200":
+          description: Active halts
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [halts]
+                properties:
+                  halts:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Halt"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+    post:
+      tags: [Operations]
+      operationId: setHaltLegacy
+      summary: Persist a global or scoped halt (equivalent to POST /v1/control/halt)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SetHaltRequest"
+      responses:
+        "200":
+          description: Persisted halt record
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Halt"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /v1/control/halts/{scope}:
+    delete:
+      tags: [Operations]
+      operationId: deleteHalt
+      summary: Remove a persisted halt by scope path segment
+      parameters:
+        - name: scope
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Halt removal result
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [scope, removed]
+                properties:
+                  scope:
+                    type: string
+                  removed:
+                    type: boolean
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+components:
+  securitySchemes:
+    ControlBearerAuth:
+      type: http
+      scheme: bearer
+      description: Human-only Control Plane bearer token (stored in Keychain or control.token). Host tokens are rejected with 403.
+
+  responses:
+    BadRequest:
+      description: Invalid request parameters
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Unauthorized:
+      description: Missing Control Plane bearer token
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Forbidden:
+      description: Invalid Control Plane token or forbidden host token
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    NotFound:
+      description: Requested resource not found
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Conflict:
+      description: CAS state transition conflict or already-decided approval
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+
+  schemas:
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+
+    ControlStatus:
+      type: object
+      required: [owner, public_authority, kid, hosts_count, sessions_count, active_halts, min_retained_event_seq]
+      properties:
+        owner:
+          type: string
+        public_authority:
+          type: string
+        kid:
+          type: string
+        hosts_count:
+          type: integer
+        sessions_count:
+          type: integer
+        active_halts:
+          type: array
+          items:
+            $ref: "#/components/schemas/Halt"
+        min_retained_event_seq:
+          type: integer
+
+    Host:
+      type: object
+      required: [host_id, machine_label, tier]
+      properties:
+        host_id:
+          type: string
+        machine_label:
+          type: string
+        tier:
+          type: string
+          enum: [untrusted_dev, privileged_ops]
+        expires_at:
+          type: [string, "null"]
+        revoked_at:
+          type: [string, "null"]
+
+    ControlPeerInfo:
+      type: object
+      required: [agent_id, addr, host_id, machine_label, tier, host_revoked, runtime, runtime_sess_id, tainted, seen_cursor, last_seen_at]
+      properties:
+        agent_id:
+          type: string
+        addr:
+          type: string
+        host_id:
+          type: string
+        machine_label:
+          type: string
+        tier:
+          type: string
+          enum: [untrusted_dev, privileged_ops]
+        host_revoked:
+          type: boolean
+        runtime:
+          type: string
+          enum: [claude, antigravity, headless]
+        runtime_sess_id:
+          type: string
+        tainted:
+          type: boolean
+        seen_cursor:
+          type: integer
+        cwd:
+          type: [string, "null"]
+        git_branch:
+          type: [string, "null"]
+        status_summary:
+          type: [string, "null"]
+        last_seen_at:
+          type: string
+
+    CircuitBreaker:
+      type: object
+      required: [contact_id, state, failures]
+      properties:
+        contact_id:
+          type: string
+        state:
+          type: string
+          enum: [closed, open, half_open]
+        failures:
+          type: integer
+        next_probe_at:
+          type: [string, "null"]
+
+    ControlContactInfo:
+      type: object
+      required: [contact_id, display_name, kind, trust_tier, key_ids, allowed_inbound_fast_lane_handlers, remote_fast_lane_handlers, circuit_breaker]
+      properties:
+        contact_id:
+          type: string
+        display_name:
+          type: string
+        kind:
+          type: string
+          enum: [zero_install, federated]
+        trust_tier:
+          type: string
+        endpoint:
+          type: [string, "null"]
+        public_authority:
+          type: [string, "null"]
+        tailscale_login:
+          type: [string, "null"]
+        key_ids:
+          type: array
+          items:
+            type: string
+        allowed_inbound_fast_lane_handlers:
+          type: array
+          items:
+            type: string
+        remote_fast_lane_handlers:
+          type: array
+          items:
+            type: string
+        circuit_breaker:
+          $ref: "#/components/schemas/CircuitBreaker"
+
+    Halt:
+      type: object
+      required: [scope, reason, halted_at]
+      properties:
+        scope:
+          type: string
+          description: "`global`, `contact:<id>`, or `agent:<id>`"
+        reason:
+          type: string
+        halted_at:
+          type: string
+
+    SetHaltRequest:
+      type: object
+      required: [scope, reason]
+      properties:
+        scope:
+          type: string
+          examples: [global, "contact:bob", "agent:mbp-claude-a1b2c3"]
+        reason:
+          type: string
+
+    ResumeHaltRequest:
+      type: object
+      required: [scope]
+      properties:
+        scope:
+          type: string
+
+    Thread:
+      type: object
+      required: [thread_id, origin_owner, tainted, turn_count, next_thread_seq, created_at]
+      properties:
+        thread_id:
+          type: string
+        origin_owner:
+          type: string
+        remote_thread_id:
+          type: [string, "null"]
+        tainted:
+          type: boolean
+        turn_count:
+          type: integer
+        next_thread_seq:
+          type: integer
+        created_at:
+          type: string
+
+    Message:
+      type: object
+      required: [id, origin_owner, thread_id, thread_seq, trace_id, direction, from_addr, to_addr, trust_tier, tainted, lane, kind, hop_count, received_at]
+      properties:
+        id:
+          type: string
+        origin_owner:
+          type: string
+        remote_msg_id:
+          type: [string, "null"]
+        client_msg_id:
+          type: [string, "null"]
+        in_reply_to:
+          type: [string, "null"]
+        thread_id:
+          type: string
+        thread_seq:
+          type: integer
+        trace_id:
+          type: string
+        direction:
+          type: string
+          enum: [internal, inbound, outbound]
+        from_addr:
+          type: string
+        to_addr:
+          type: string
+        trust_tier:
+          type: string
+        tainted:
+          type: boolean
+        lane:
+          type: string
+          enum: [internal, ad_hoc, fast_lane, zero_install]
+        kind:
+          type: string
+        handler_name:
+          type: [string, "null"]
+        subject:
+          type: [string, "null"]
+        body:
+          type: [string, "null"]
+        structured_json:
+          type: [string, "null"]
+        hop_count:
+          type: integer
+        received_at:
+          type: string
+
+    MessageState:
+      type: object
+      required: [message_id, state, version, updated_at]
+      properties:
+        message_id:
+          type: string
+        state:
+          type: string
+          enum: [queued, pending_approval, delivered, in_progress, completed, rejected, expired]
+        version:
+          type: integer
+        expires_at:
+          type: [string, "null"]
+        claimed_by:
+          type: [string, "null"]
+        lease_until:
+          type: [string, "null"]
+        fence_token:
+          type: [string, "null"]
+        updated_at:
+          type: string
+
+    MessageWithState:
+      type: object
+      required: [message, state]
+      properties:
+        message:
+          $ref: "#/components/schemas/Message"
+        state:
+          $ref: "#/components/schemas/MessageState"
+
+    MessageTransition:
+      type: object
+      required: [seq, message_id, to_state, actor, ts]
+      properties:
+        seq:
+          type: integer
+        message_id:
+          type: string
+        from_state:
+          type: [string, "null"]
+        to_state:
+          type: string
+        actor:
+          type: string
+        ts:
+          type: string
+
+    ThreadSummary:
+      type: object
+      required: [thread, participants, message_count, trust_tiers, lanes, total_input_tokens, total_output_tokens, total_cost_usd]
+      properties:
+        thread:
+          $ref: "#/components/schemas/Thread"
+        participants:
+          type: array
+          items:
+            type: string
+        message_count:
+          type: integer
+        latest_message:
+          oneOf:
+            - $ref: "#/components/schemas/Message"
+            - type: "null"
+        latest_state:
+          type: [string, "null"]
+        trust_tiers:
+          type: array
+          items:
+            type: string
+        lanes:
+          type: array
+          items:
+            type: string
+        total_input_tokens:
+          type: integer
+        total_output_tokens:
+          type: integer
+        total_cost_usd:
+          type: number
+
+    ThreadDetail:
+      type: object
+      required: [thread, participants, messages, usage]
+      properties:
+        thread:
+          $ref: "#/components/schemas/Thread"
+        participants:
+          type: array
+          items:
+            type: string
+        messages:
+          type: array
+          items:
+            $ref: "#/components/schemas/MessageWithState"
+        usage:
+          $ref: "#/components/schemas/TraceUsageSummary"
+
+    Approval:
+      type: object
+      required: [approval_id, message_id, mode, decision, exec_state, version, expires_at, created_at]
+      properties:
+        approval_id:
+          type: string
+        message_id:
+          type: string
+        mode:
+          type: string
+          enum: [human_qa, proposal_exec, tier0_mint, reply_release]
+        proposal_hash:
+          type: [string, "null"]
+        proposal_json:
+          type: [string, "null"]
+        decision:
+          type: string
+          enum: [pending, approved, rejected, expired]
+        exec_state:
+          type: string
+          enum: [none, running, done]
+        version:
+          type: integer
+        decided_by:
+          type: [string, "null"]
+        note:
+          type: [string, "null"]
+        expires_at:
+          type: string
+        created_at:
+          type: string
+        decided_at:
+          type: [string, "null"]
+
+    ApprovalWithMessage:
+      type: object
+      required: [approval, message]
+      properties:
+        approval:
+          $ref: "#/components/schemas/Approval"
+        message:
+          $ref: "#/components/schemas/Message"
+
+    ApprovalDecisionRequest:
+      type: object
+      properties:
+        reply:
+          type: [string, "null"]
+          description: Required for `human_qa` approvals
+        note:
+          type: [string, "null"]
+
+    ApprovalActionResponse:
+      type: object
+      required: [approval]
+      properties:
+        approval:
+          $ref: "#/components/schemas/Approval"
+        reply_token:
+          type: [string, "null"]
+        reply_url:
+          type: [string, "null"]
+        outbox_id:
+          type: [string, "null"]
+        reply_message_id:
+          type: [string, "null"]
+        proposal_result: {}
+
+    OutboxItem:
+      type: object
+      required: [id, message_id, sender_agent_id, contact_id, attempt, next_retry_at, expires_at, status]
+      properties:
+        id:
+          type: string
+        message_id:
+          type: string
+        sender_agent_id:
+          type: string
+        contact_id:
+          type: string
+        attempt:
+          type: integer
+        next_retry_at:
+          type: string
+        locked_until:
+          type: [string, "null"]
+        expires_at:
+          type: string
+        status:
+          type: string
+          enum: [pending, delivered, dlq]
+        dlq_reason:
+          type: [string, "null"]
+
+    AuditEvent:
+      type: object
+      required: [seq, ts, trace_id, event_type, actor, details_json, prev_hash, event_hash]
+      properties:
+        seq:
+          type: integer
+        ts:
+          type: string
+        trace_id:
+          type: string
+        event_type:
+          type: string
+        actor:
+          type: string
+        details_json:
+          type: string
+        prev_hash:
+          type: string
+        event_hash:
+          type: string
+
+    AuditVerifyReport:
+      type: object
+      required: [valid, total_events, last_seq, last_hash, checkpoints_verified, errors]
+      properties:
+        valid:
+          type: boolean
+        total_events:
+          type: integer
+        last_seq:
+          type: integer
+        last_hash:
+          type: string
+        checkpoints_verified:
+          type: integer
+        errors:
+          type: array
+          items:
+            type: string
+
+    TraceUsageRecord:
+      type: object
+      required: [id, trace_id, agent_id, input_tokens, output_tokens, cost_usd, recorded_at]
+      properties:
+        id:
+          type: string
+        trace_id:
+          type: string
+        message_id:
+          type: [string, "null"]
+        agent_id:
+          type: string
+        model:
+          type: [string, "null"]
+        input_tokens:
+          type: integer
+        output_tokens:
+          type: integer
+        cost_usd:
+          type: number
+        recorded_at:
+          type: string
+
+    TraceUsageBreakdown:
+      type: object
+      required: [agent_id, input_tokens, output_tokens, cost_usd, entries]
+      properties:
+        agent_id:
+          type: string
+        model:
+          type: [string, "null"]
+        input_tokens:
+          type: integer
+        output_tokens:
+          type: integer
+        cost_usd:
+          type: number
+        entries:
+          type: integer
+
+    TraceUsageSummary:
+      type: object
+      required: [total_input_tokens, total_output_tokens, total_cost_usd, breakdown, records]
+      properties:
+        total_input_tokens:
+          type: integer
+        total_output_tokens:
+          type: integer
+        total_cost_usd:
+          type: number
+        breakdown:
+          type: array
+          items:
+            $ref: "#/components/schemas/TraceUsageBreakdown"
+        records:
+          type: array
+          items:
+            $ref: "#/components/schemas/TraceUsageRecord"
+
+    TraceDetail:
+      type: object
+      required: [trace_id, messages, transitions, approvals, outbox, audit_events, usage]
+      properties:
+        trace_id:
+          type: string
+        messages:
+          type: array
+          items:
+            $ref: "#/components/schemas/MessageWithState"
+        transitions:
+          type: array
+          items:
+            $ref: "#/components/schemas/MessageTransition"
+        approvals:
+          type: array
+          items:
+            $ref: "#/components/schemas/Approval"
+        outbox:
+          type: array
+          items:
+            $ref: "#/components/schemas/OutboxItem"
+        audit_events:
+          type: array
+          items:
+            $ref: "#/components/schemas/AuditEvent"
+        usage:
+          $ref: "#/components/schemas/TraceUsageSummary"

@@ -172,6 +172,9 @@ async fn claude_and_antigravity_hook_contracts_live() {
         outbox_max_attempts: 10,
         trusted_proxy_ips: Vec::new(),
         notifications: Default::default(),
+        discovery: Default::default(),
+        audit: Default::default(),
+        control_cors: Default::default(),
     };
 
     let db = Database::open(&db_path).unwrap();

@@ -55,6 +55,9 @@ async fn e2e_two_agent_messaging_sse_replay_resync_halt_and_jsonrpc_compliance()
         outbox_max_attempts: 10,
         trusted_proxy_ips: Vec::new(),
         notifications: Default::default(),
+        discovery: Default::default(),
+        audit: Default::default(),
+        control_cors: Default::default(),
     };
 
     let db = Database::open(&db_path).unwrap();

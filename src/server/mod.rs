@@ -1,3 +1,5 @@
+pub mod a2a;
+pub mod audit_mirror;
 pub mod control_client;
 pub mod federation;
 pub mod mcp_handler;
@@ -7,15 +9,23 @@ pub mod ui;
 
 use crate::config::{expand_tilde, ContactsConfig, HubConfig};
 use crate::crypto::{constant_time_eq, set_dir_mode_0700, set_file_mode_0600, sha256_hex, KeyPair};
-use crate::db::models::{ApoError, Host, StreamEvent};
+use crate::db::models::{
+    ApoError, AuditVerifyReport, CircuitBreaker, ControlContactInfo, Host, StreamEvent,
+    TraceUsageInput,
+};
 use crate::db::Database;
 use crate::policy::sandbox::FastLaneSemaphores;
 use crate::policy::Tier;
 use crate::server::mcp_handler::{handle_mcp_rpc, JsonRpcRequest};
 use crate::server::ui::{execute_approval_approve, UiAuthStore};
 use anyhow::{Context, Result};
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::http::header::{
+    ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
+    ACCESS_CONTROL_MAX_AGE, CONTENT_TYPE, ORIGIN, VARY,
+};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -113,6 +123,7 @@ pub struct AppState {
     breaker_open_secs_val: AtomicI64,
     outbox_backoff_base_ms_val: AtomicI64,
     outbox_max_attempts_val: AtomicI64,
+    pub last_mirrored_webhook_seq: AtomicI64,
 }
 
 #[derive(Clone)]
@@ -163,7 +174,37 @@ impl AppState {
             breaker_open_secs_val: AtomicI64::new(breaker_open_secs),
             outbox_backoff_base_ms_val: AtomicI64::new(outbox_backoff_base_ms),
             outbox_max_attempts_val: AtomicI64::new(outbox_max_attempts),
+            last_mirrored_webhook_seq: AtomicI64::new(0),
         })
+    }
+
+    /// Write a signed audit checkpoint to the local sink, atomically mirror to `[audit].mirror_file`
+    /// if configured, and dispatch a non-blocking signed POST to `[audit].mirror_webhook_url` if configured.
+    pub async fn sync_audit_checkpoint(
+        self: &Arc<Self>,
+    ) -> Result<Option<crate::crypto::AuditCheckpoint>, ApoError> {
+        let db = self.db.clone();
+        let key = self.keypair.clone();
+        let cp_path = expand_tilde(&self.config.checkpoint_path);
+        let mirror_path = self
+            .config
+            .audit
+            .mirror_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(expand_tilde);
+
+        let cp_opt = tokio::task::spawn_blocking(move || {
+            db.write_checkpoint_with_mirror_sync(&key, &cp_path, mirror_path.as_deref())
+        })
+        .await
+        .map_err(|e| ApoError::Internal(anyhow::anyhow!("checkpoint task join failed: {}", e)))??;
+
+        if let Some(ref cp) = cp_opt {
+            audit_mirror::dispatch_checkpoint_webhook(self, cp.clone());
+        }
+        Ok(cp_opt)
     }
 
     /// Dynamically load `contacts.yaml` off the async executor so endpoint / key rotations take
@@ -420,15 +461,168 @@ async fn require_control_auth(
     Ok(())
 }
 
-/// Build the combined HTTP router (Host Plane + Federation Plane + Tier 0 Reply Links + Human Control Plane).
+const OPENAPI_YAML: &str = include_str!("../../docs/openapi.yaml");
+
+/// Validate that an HTTP `Origin` header is an explicit loopback origin
+/// (`http://127.0.0.1:<port>`, `http://localhost:<port>`, or `http://[::1]:<port>`)
+/// with no path, query, fragment, userinfo, or wildcard.
+pub fn validate_loopback_cors_origin(origin: &str, explicit_allowlist: &[String]) -> Option<String> {
+    let trimmed = origin.trim();
+    if trimmed.is_empty() || trimmed == "*" || trimmed.contains('*') {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "http" {
+        return None;
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || (parsed.path() != "/" && !parsed.path().is_empty())
+    {
+        return None;
+    }
+    // Reject trailing slashes in raw Origin header (RFC 6454 serialized origins have no trailing slash)
+    if trimmed.ends_with('/') {
+        return None;
+    }
+    let is_loopback = match parsed.host()? {
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => ip.is_loopback(),
+        url::Host::Domain(dom) => dom.eq_ignore_ascii_case("localhost"),
+    };
+    if !is_loopback {
+        return None;
+    }
+    let normalized = parsed.origin().ascii_serialization();
+    if normalized != trimmed {
+        return None;
+    }
+    if !explicit_allowlist.is_empty() {
+        let matched = explicit_allowlist
+            .iter()
+            .filter(|entry| {
+                let e = entry.trim();
+                !e.is_empty() && !e.contains('*')
+            })
+            .any(|entry| entry.trim() == normalized);
+        if !matched {
+            return None;
+        }
+    }
+    Some(normalized)
+}
+
+async fn control_cors_middleware(
+    State(plane): State<PlaneState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if !req.uri().path().starts_with("/v1/control/") {
+        return next.run(req).await;
+    }
+
+    let cors_cfg = &plane.app.config.control_cors;
+    let origin_header = req
+        .headers()
+        .get(ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(String::from);
+
+    let allowed_origin = if cors_cfg.allow_loopback_dev {
+        origin_header
+            .as_deref()
+            .and_then(|orig| validate_loopback_cors_origin(orig, &cors_cfg.allowed_origins))
+    } else {
+        None
+    };
+
+    if req.method() == Method::OPTIONS {
+        if let Some(orig) = allowed_origin {
+            let mut resp = StatusCode::NO_CONTENT.into_response();
+            let headers = resp.headers_mut();
+            if let Ok(hv) = HeaderValue::from_str(&orig) {
+                headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, hv);
+            }
+            headers.insert(VARY, HeaderValue::from_static("Origin"));
+            headers.insert(
+                ACCESS_CONTROL_ALLOW_METHODS,
+                HeaderValue::from_static("GET, POST, DELETE, OPTIONS"),
+            );
+            headers.insert(
+                ACCESS_CONTROL_ALLOW_HEADERS,
+                HeaderValue::from_static("Authorization, Content-Type, Last-Event-ID"),
+            );
+            headers.insert(ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
+            return resp;
+        }
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "cors_origin_denied" })),
+        )
+            .into_response();
+    }
+
+    let mut resp = next.run(req).await;
+    if let Some(orig) = allowed_origin {
+        let headers = resp.headers_mut();
+        if let Ok(hv) = HeaderValue::from_str(&orig) {
+            headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, hv);
+        }
+        headers.insert(VARY, HeaderValue::from_static("Origin"));
+    }
+    resp
+}
+
+fn attach_control_plane_routes(router: Router<PlaneState>) -> Router<PlaneState> {
+    router
+        .route("/v1/control/openapi.yaml", get(get_control_openapi))
+        .route("/v1/control/events", get(get_control_events))
+        .route("/v1/control/threads", get(get_threads))
+        .route("/v1/control/threads/{id}", get(get_thread_by_id))
+        .route("/v1/control/halts", get(get_halts).post(post_halt))
+        .route("/v1/control/halts/{scope}", delete(delete_halt))
+        .route("/v1/control/halt", post(post_halt))
+        .route("/v1/control/resume", post(post_resume))
+        .route("/v1/control/trace/{msg_id}", get(get_trace))
+        .route("/v1/control/traces/{trace_id}", get(get_trace_detail))
+        .route("/v1/control/hosts", get(get_hosts))
+        .route("/v1/control/hosts/enroll", post(post_enroll_host))
+        .route("/v1/control/hosts/{host_id}/revoke", post(post_revoke_host))
+        .route("/v1/control/sessions", get(get_sessions))
+        .route("/v1/control/peers", get(get_control_peers))
+        .route("/v1/control/contacts", get(get_control_contacts))
+        .route("/v1/control/audit", get(get_audit_events))
+        .route("/v1/control/audit/verify", get(get_audit_verify))
+        .route("/v1/control/status", get(get_control_status))
+        .route("/v1/control/approvals", get(get_approvals))
+        .route(
+            "/v1/control/approvals/{id}/bootstrap-nonce",
+            post(post_approval_bootstrap_nonce),
+        )
+        .route(
+            "/v1/control/approvals/{id}/approve",
+            post(post_approval_approve),
+        )
+        .route(
+            "/v1/control/approvals/{id}/reject",
+            post(post_approval_reject),
+        )
+        .route("/v1/control/outbox", get(get_outbox))
+}
+
+/// Build the combined HTTP router (Host Plane + Federation Plane + A2A Card + Tier 0 Reply Links + Human Control Plane).
 /// Note: Embedded Approval UI (`/ui/*`) is NEVER mounted here; it lives exclusively on the dedicated `127.0.0.1` listener.
 pub fn build_http_router(app: Arc<AppState>) -> Router {
     let plane = PlaneState {
         app,
         is_unix_control_sock: false,
     };
-    Router::new()
+    let base = Router::new()
         .route("/healthz", get(healthz))
+        // A2A Discovery Agent Card (default-deny: contact-scoped signed GET unless opted into public_agent_card)
+        .route("/.well-known/agent.json", get(a2a::get_well_known_agent_card))
         // Tier 0 Zero-Install Coworker Reply Links
         .route(
             "/reply/{token}",
@@ -449,31 +643,16 @@ pub fn build_http_router(app: Arc<AppState>) -> Router {
         .route("/v1/host/sessions/upsert", post(post_host_session_upsert))
         .route("/v1/host/events", get(get_host_events))
         .route("/v1/host/inbox/summary", get(get_host_inbox_summary))
-        // Human Control Plane (TCP HTTP - requires human control token, rejects host tokens)
-        .route("/v1/control/events", get(get_control_events))
-        .route("/v1/control/halts", get(get_halts).post(post_halt))
-        .route("/v1/control/halts/{scope}", delete(delete_halt))
-        .route("/v1/control/trace/{msg_id}", get(get_trace))
-        .route("/v1/control/hosts", get(get_hosts))
-        .route("/v1/control/hosts/enroll", post(post_enroll_host))
-        .route("/v1/control/hosts/{host_id}/revoke", post(post_revoke_host))
-        .route("/v1/control/sessions", get(get_sessions))
-        .route("/v1/control/audit/verify", get(get_audit_verify))
-        .route("/v1/control/status", get(get_control_status))
-        .route("/v1/control/approvals", get(get_approvals))
         .route(
-            "/v1/control/approvals/{id}/bootstrap-nonce",
-            post(post_approval_bootstrap_nonce),
-        )
-        .route(
-            "/v1/control/approvals/{id}/approve",
-            post(post_approval_approve),
-        )
-        .route(
-            "/v1/control/approvals/{id}/reject",
-            post(post_approval_reject),
-        )
-        .route("/v1/control/outbox", get(get_outbox))
+            "/v1/host/traces/{trace_id}/usage",
+            post(post_host_trace_usage),
+        );
+
+    attach_control_plane_routes(base)
+        .layer(middleware::from_fn_with_state(
+            plane.clone(),
+            control_cors_middleware,
+        ))
         .with_state(plane)
 }
 
@@ -483,33 +662,7 @@ pub fn build_control_unix_router(app: Arc<AppState>) -> Router {
         app,
         is_unix_control_sock: true,
     };
-    Router::new()
-        .route("/healthz", get(healthz))
-        .route("/v1/control/events", get(get_control_events))
-        .route("/v1/control/halts", get(get_halts).post(post_halt))
-        .route("/v1/control/halts/{scope}", delete(delete_halt))
-        .route("/v1/control/trace/{msg_id}", get(get_trace))
-        .route("/v1/control/hosts", get(get_hosts))
-        .route("/v1/control/hosts/enroll", post(post_enroll_host))
-        .route("/v1/control/hosts/{host_id}/revoke", post(post_revoke_host))
-        .route("/v1/control/sessions", get(get_sessions))
-        .route("/v1/control/audit/verify", get(get_audit_verify))
-        .route("/v1/control/status", get(get_control_status))
-        .route("/v1/control/approvals", get(get_approvals))
-        .route(
-            "/v1/control/approvals/{id}/bootstrap-nonce",
-            post(post_approval_bootstrap_nonce),
-        )
-        .route(
-            "/v1/control/approvals/{id}/approve",
-            post(post_approval_approve),
-        )
-        .route(
-            "/v1/control/approvals/{id}/reject",
-            post(post_approval_reject),
-        )
-        .route("/v1/control/outbox", get(get_outbox))
-        .with_state(plane)
+    attach_control_plane_routes(Router::new().route("/healthz", get(healthz))).with_state(plane)
 }
 
 async fn healthz() -> impl IntoResponse {
@@ -659,6 +812,57 @@ async fn get_host_inbox_summary(
         "current_event_seq": current_event_seq,
         "agents": agents,
     })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RecordTraceUsageRequest {
+    pub agent_id: String,
+    #[serde(default)]
+    pub session_secret: Option<String>,
+    #[serde(default)]
+    pub message_id: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub input_tokens: i64,
+    #[serde(default)]
+    pub output_tokens: i64,
+    #[serde(default)]
+    pub cost_usd: f64,
+}
+
+async fn post_host_trace_usage(
+    State(plane): State<PlaneState>,
+    headers: HeaderMap,
+    Path(trace_id): Path<String>,
+    Json(body): Json<RecordTraceUsageRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let host = require_host_auth(&plane.app, &headers).await?;
+    if !plane.app.host_rate_limiter.allow(&host.host_id) {
+        return Err(ApiError(ApoError::TooManyRequests(format!(
+            "host rate limit exceeded for {}",
+            host.host_id
+        ))));
+    }
+    let usage = TraceUsageInput {
+        model: body.model,
+        input_tokens: body.input_tokens,
+        output_tokens: body.output_tokens,
+        cost_usd: body.cost_usd,
+    };
+    let record = plane
+        .app
+        .db
+        .record_trace_usage(
+            host.host_id,
+            body.agent_id,
+            body.session_secret,
+            trace_id,
+            body.message_id,
+            usage,
+        )
+        .await?;
+    Ok(Json(json!({ "usage": record })))
 }
 
 // -----------------------------------------------------------------------------
@@ -821,23 +1025,269 @@ async fn get_sessions(
     Ok(Json(json!({ "sessions": sessions })))
 }
 
-async fn get_audit_verify(
+async fn get_control_openapi(
+    State(plane): State<PlaneState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    require_control_auth(&plane, &headers).await?;
+    let mut resp = (StatusCode::OK, OPENAPI_YAML).into_response();
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/yaml; charset=utf-8"),
+    );
+    Ok(resp)
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ThreadsQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn get_threads(
+    State(plane): State<PlaneState>,
+    headers: HeaderMap,
+    Query(query): Query<ThreadsQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    require_control_auth(&plane, &headers).await?;
+    let threads = plane.app.db.list_threads(query.limit).await?;
+    Ok(Json(json!({ "threads": threads })))
+}
+
+async fn get_thread_by_id(
+    State(plane): State<PlaneState>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    require_control_auth(&plane, &headers).await?;
+    let detail = plane
+        .app
+        .db
+        .get_thread_detail(thread_id.clone())
+        .await?
+        .ok_or_else(|| ApiError(ApoError::NotFound(format!("thread not found: {}", thread_id))))?;
+    Ok(Json(detail))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ResumeHaltRequest {
+    pub scope: String,
+}
+
+async fn post_resume(
+    State(plane): State<PlaneState>,
+    headers: HeaderMap,
+    Json(body): Json<ResumeHaltRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    require_control_auth(&plane, &headers).await?;
+    let scope = body.scope.trim().to_string();
+    if scope.is_empty() {
+        return Err(ApiError(ApoError::BadRequest(
+            "scope is required".to_string(),
+        )));
+    }
+    let (removed, _ev) = plane
+        .app
+        .db
+        .remove_halt(scope.clone(), "human_operator".to_string())
+        .await?;
+    plane.app.wake_outbox();
+    Ok(Json(json!({ "scope": scope, "removed": removed })))
+}
+
+async fn get_trace_detail(
+    State(plane): State<PlaneState>,
+    headers: HeaderMap,
+    Path(trace_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    require_control_auth(&plane, &headers).await?;
+    let detail = plane
+        .app
+        .db
+        .get_trace_detail(trace_id.clone())
+        .await?
+        .ok_or_else(|| ApiError(ApoError::NotFound(format!("trace not found: {}", trace_id))))?;
+    Ok(Json(detail))
+}
+
+async fn get_control_peers(
     State(plane): State<PlaneState>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     require_control_auth(&plane, &headers).await?;
-    let cp_path = PathBuf::from(&plane.app.config.checkpoint_path);
+    let peers = plane
+        .app
+        .db
+        .list_control_peers(plane.app.config.owner.clone())
+        .await?;
+    let hosts = plane.app.db.list_hosts().await?;
+    Ok(Json(json!({
+        "peers": peers,
+        "hosts": hosts,
+    })))
+}
+
+async fn get_control_contacts(
+    State(plane): State<PlaneState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    require_control_auth(&plane, &headers).await?;
+    let contacts_cfg = plane.app.load_contacts().await;
+    let breakers = plane.app.db.list_circuit_breakers().await?;
+    let breaker_map: HashMap<String, CircuitBreaker> = breakers
+        .into_iter()
+        .map(|b| (b.contact_id.clone(), b))
+        .collect();
+
+    let mut contacts = Vec::new();
+    for (cid, entry) in &contacts_cfg.contacts {
+        let kind = if entry.is_zero_install() {
+            "zero_install"
+        } else {
+            "federated"
+        };
+        let breaker = breaker_map.get(cid).cloned().unwrap_or(CircuitBreaker {
+            contact_id: cid.clone(),
+            state: "closed".to_string(),
+            failures: 0,
+            next_probe_at: None,
+        });
+        contacts.push(ControlContactInfo {
+            contact_id: cid.clone(),
+            display_name: entry.display_name.clone().unwrap_or_else(|| cid.clone()),
+            kind: kind.to_string(),
+            trust_tier: entry.effective_trust_tier().to_string(),
+            endpoint: entry.endpoint.clone(),
+            public_authority: entry.effective_public_authority(),
+            tailscale_login: entry.tailscale_login.clone(),
+            key_ids: entry.keys.iter().map(|k| k.kid.clone()).collect(),
+            allowed_inbound_fast_lane_handlers: entry.allowed_inbound_fast_lane_handlers.clone(),
+            remote_fast_lane_handlers: entry.remote_fast_lane_handlers.clone(),
+            circuit_breaker: breaker,
+        });
+    }
+    let fast_lane_handlers: Vec<String> = contacts_cfg.fast_lane_handlers.keys().cloned().collect();
+    Ok(Json(json!({
+        "contacts": contacts,
+        "fast_lane_handlers": fast_lane_handlers,
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AuditListQuery {
+    #[serde(default)]
+    event_type: Option<String>,
+    #[serde(default)]
+    actor: Option<String>,
+    #[serde(default)]
+    trace_id: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    before_seq: Option<i64>,
+}
+
+async fn get_audit_events(
+    State(plane): State<PlaneState>,
+    headers: HeaderMap,
+    Query(query): Query<AuditListQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    require_control_auth(&plane, &headers).await?;
+    let event_type = query.event_type.filter(|s| !s.trim().is_empty());
+    let actor = query.actor.filter(|s| !s.trim().is_empty());
+    let trace_id = query.trace_id.filter(|s| !s.trim().is_empty());
+    let events = plane
+        .app
+        .db
+        .list_audit_events(event_type, actor, trace_id, query.limit, query.before_seq)
+        .await?;
+    Ok(Json(json!({ "events": events })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AuditVerifyQuery {
+    #[serde(default)]
+    source: Option<String>,
+}
+
+async fn get_audit_verify(
+    State(plane): State<PlaneState>,
+    headers: HeaderMap,
+    Query(query): Query<AuditVerifyQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    require_control_auth(&plane, &headers).await?;
+    let cp_path = expand_tilde(&plane.app.config.checkpoint_path);
+    let mirror_path = plane
+        .app
+        .config
+        .audit
+        .mirror_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(expand_tilde);
     let keyring: Vec<(String, String)> = plane
         .app
         .active_keypairs()
         .into_iter()
         .map(|kp| (kp.kid.clone(), kp.public_hex()))
         .collect();
-    let report = plane
-        .app
-        .db
-        .verify_audit_keyring(Some(cp_path), keyring)
-        .await?;
+
+    let source = query
+        .source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("all")
+        .to_ascii_lowercase();
+
+    let report: AuditVerifyReport = match source.as_str() {
+        "local" => {
+            plane
+                .app
+                .db
+                .verify_audit_keyring(Some(cp_path), keyring)
+                .await?
+        }
+        "mirror" => {
+            let Some(mp) = mirror_path else {
+                return Err(ApiError(ApoError::BadRequest(
+                    "audit.mirror_file is not configured".to_string(),
+                )));
+            };
+            plane
+                .app
+                .db
+                .verify_audit_keyring(Some(mp), keyring)
+                .await?
+        }
+        "all" => {
+            let mut combined = plane
+                .app
+                .db
+                .verify_audit_keyring(Some(cp_path), keyring.clone())
+                .await?;
+            if let Some(mp) = mirror_path {
+                let mirror_report = plane
+                    .app
+                    .db
+                    .verify_audit_keyring(Some(mp), keyring)
+                    .await?;
+                combined.checkpoints_verified += mirror_report.checkpoints_verified;
+                for err in mirror_report.errors {
+                    combined.errors.push(format!("mirror: {}", err));
+                }
+                combined.valid = combined.errors.is_empty();
+            }
+            combined
+        }
+        other => {
+            return Err(ApiError(ApoError::BadRequest(format!(
+                "invalid audit verify source '{}': expected 'all', 'local', or 'mirror'",
+                other
+            ))));
+        }
+    };
     Ok(Json(report))
 }
 
@@ -1257,17 +1707,8 @@ pub async fn start_server(
                     if let Err(e) = bg_state.db.prune_expired_nonces().await {
                         tracing::warn!("prune_expired_nonces failed: {}", e);
                     }
-                    let db = bg_state.db.clone();
-                    let key = bg_state.keypair.clone();
-                    let cp_path = PathBuf::from(&bg_state.config.checkpoint_path);
-                    match tokio::task::spawn_blocking(move || {
-                        db.write_checkpoint_sync(&key, &cp_path)
-                    })
-                    .await
-                    {
-                        Ok(Ok(_)) => {}
-                        Ok(Err(e)) => tracing::warn!("write_checkpoint_sync failed: {}", e),
-                        Err(e) => tracing::warn!("checkpoint task join failed: {}", e),
+                    if let Err(e) = bg_state.sync_audit_checkpoint().await {
+                        tracing::warn!("sync_audit_checkpoint failed: {}", e);
                     }
                 }
             }

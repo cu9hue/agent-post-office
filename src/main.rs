@@ -1,8 +1,8 @@
 use anyhow::{anyhow, Context, Result};
 use apo::config::{
-    default_apo_home, default_host_config_path, default_hub_dir, expand_tilde, BrokerLimits,
-    ContactCard, ContactEntry, ContactKey, ContactKind, ContactsConfig, HostConfig, HubConfig,
-    NotificationsConfig,
+    default_apo_home, default_host_config_path, default_hub_dir, expand_tilde, AuditMirrorConfig,
+    BrokerLimits, ContactCard, ContactEntry, ContactKey, ContactKind, ContactsConfig,
+    ControlCorsConfig, DiscoveryConfig, HostConfig, HubConfig, NotificationsConfig,
 };
 use apo::crypto::{
     format_utc_rfc3339, generate_token, normalize_public_authority, set_dir_mode_0700, sha256_hex,
@@ -248,10 +248,13 @@ enum HookRuntime {
 
 #[derive(Subcommand)]
 enum AuditCommands {
-    /// Verify the serialized SHA-256 hash chain and signed drop-copy checkpoints
+    /// Verify the serialized SHA-256 hash chain and signed drop-copy (or off-box mirror) checkpoints
     Verify {
         #[arg(long)]
         data_dir: Option<PathBuf>,
+        /// Optional explicit checkpoint JSONL path (e.g. off-box mirror file)
+        #[arg(long)]
+        checkpoints: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -471,7 +474,11 @@ async fn run_async(cmd: Commands) -> Result<()> {
         } => cmd_tail(host, last_event_id, data_dir, config, hub_url, control_token).await,
 
         Commands::Audit { action } => match action {
-            AuditCommands::Verify { data_dir, json } => cmd_audit_verify(data_dir, json),
+            AuditCommands::Verify {
+                data_dir,
+                checkpoints,
+                json,
+            } => cmd_audit_verify(data_dir, checkpoints, json),
         },
 
         Commands::Contact { action } => match action {
@@ -586,6 +593,9 @@ fn cmd_init(
         outbox_max_attempts: 10,
         trusted_proxy_ips: Vec::new(),
         notifications: NotificationsConfig::default(),
+        discovery: DiscoveryConfig::default(),
+        audit: AuditMirrorConfig::default(),
+        control_cors: ControlCorsConfig::default(),
     };
     config.save(&hub_config_path)?;
 
@@ -1177,6 +1187,29 @@ async fn cmd_trace(
             );
         }
     }
+    let usage = &bundle_val["usage"];
+    if usage.is_object() {
+        let total_in = usage["total_input_tokens"].as_i64().unwrap_or(0);
+        let total_out = usage["total_output_tokens"].as_i64().unwrap_or(0);
+        let total_cost = usage["total_cost_usd"].as_f64().unwrap_or(0.0);
+        println!(
+            "  usage: input_tokens={} output_tokens={} cost_usd=${:.6}",
+            total_in, total_out, total_cost
+        );
+        if let Some(breakdown) = usage["breakdown"].as_array() {
+            for b in breakdown {
+                println!(
+                    "    - agent={} model={} in={} out={} cost=${:.6} (entries={})",
+                    b["agent_id"].as_str().unwrap_or(""),
+                    b["model"].as_str().unwrap_or("-"),
+                    b["input_tokens"].as_i64().unwrap_or(0),
+                    b["output_tokens"].as_i64().unwrap_or(0),
+                    b["cost_usd"].as_f64().unwrap_or(0.0),
+                    b["entries"].as_u64().unwrap_or(0)
+                );
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1271,7 +1304,11 @@ async fn cmd_tail(
     .await
 }
 
-fn cmd_audit_verify(data_dir: Option<PathBuf>, as_json: bool) -> Result<()> {
+fn cmd_audit_verify(
+    data_dir: Option<PathBuf>,
+    checkpoints_override: Option<PathBuf>,
+    as_json: bool,
+) -> Result<()> {
     let dir = data_dir.unwrap_or_else(default_hub_dir);
     let cfg = HubConfig::load(&dir.join("hub.toml"))?;
     let keypair = KeyPair::load_from_path(Path::new(&cfg.key_path))?;
@@ -1281,10 +1318,45 @@ fn cmd_audit_verify(data_dir: Option<PathBuf>, as_json: bool) -> Result<()> {
         keyring.push((ek.kid.clone(), ek.public_hex()));
     }
     let db = Database::open(Path::new(&cfg.db_path))?;
-    let cp_path = PathBuf::from(&cfg.checkpoint_path);
-    let report = db
-        .verify_audit_keyring_sync(Some(&cp_path), &keyring)
-        .map_err(|e| anyhow!("{}", e))?;
+
+    let mut report = if let Some(explicit_cp) = checkpoints_override {
+        let mut r = db
+            .verify_audit_keyring_sync(Some(&explicit_cp), &keyring)
+            .map_err(|e| anyhow!("{}", e))?;
+        if !explicit_cp.exists() && r.errors.is_empty() {
+            r.errors.push(format!(
+                "explicit checkpoint file missing at {}",
+                explicit_cp.display()
+            ));
+            r.valid = false;
+        }
+        r
+    } else {
+        let cp_path = expand_tilde(&cfg.checkpoint_path);
+        let mut combined = db
+            .verify_audit_keyring_sync(Some(&cp_path), &keyring)
+            .map_err(|e| anyhow!("{}", e))?;
+        if let Some(mirror_raw) = cfg
+            .audit
+            .mirror_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let mp = expand_tilde(mirror_raw);
+            let mirror_report = db
+                .verify_audit_keyring_sync(Some(&mp), &keyring)
+                .map_err(|e| anyhow!("{}", e))?;
+            combined.checkpoints_verified += mirror_report.checkpoints_verified;
+            for err in mirror_report.errors {
+                combined.errors.push(format!("mirror: {}", err));
+            }
+            combined.valid = combined.errors.is_empty();
+        }
+        combined
+    };
+
+    report.valid = report.errors.is_empty();
 
     if as_json {
         println!("{}", serde_json::to_string_pretty(&report)?);

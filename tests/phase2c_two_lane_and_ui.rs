@@ -144,6 +144,9 @@ sys.stdout.flush()
         outbox_max_attempts: 10,
         trusted_proxy_ips: Vec::new(),
         notifications: NotificationsConfig::default(),
+        discovery: Default::default(),
+        audit: Default::default(),
+        control_cors: Default::default(),
     };
     let bob_cfg = HubConfig {
         owner: "bob".into(),
@@ -169,6 +172,9 @@ sys.stdout.flush()
         outbox_max_attempts: 10,
         trusted_proxy_ips: Vec::new(),
         notifications: NotificationsConfig::default(),
+        discovery: Default::default(),
+        audit: Default::default(),
+        control_cors: Default::default(),
     };
 
     let alice_db = Database::open(&alice_dir.join("apo.db")).unwrap();
@@ -259,6 +265,9 @@ sys.stdout.flush()
             max_stdout_bytes: 16 * 1024,
             rlimit_as_bytes: None,
             rlimit_nproc: None,
+            name: None,
+            description: None,
+            public: false,
         },
     );
     bob_contacts.fast_lane_handlers.insert(
@@ -275,6 +284,9 @@ sys.stdout.flush()
             max_stdout_bytes: 16 * 1024,
             rlimit_as_bytes: None,
             rlimit_nproc: None,
+            name: None,
+            description: None,
+            public: false,
         },
     );
     bob_contacts.fast_lane_handlers.insert(
@@ -291,6 +303,9 @@ sys.stdout.flush()
             max_stdout_bytes: 16 * 1024,
             rlimit_as_bytes: None,
             rlimit_nproc: None,
+            name: None,
+            description: None,
+            public: false,
         },
     );
     bob_contacts.save(&bob_dir.join("contacts.yaml")).unwrap();
@@ -574,6 +589,9 @@ print(json.dumps({{"restarted": args["service"], "run_count": n + 1}}))
         outbox_max_attempts: 10,
         trusted_proxy_ips: Vec::new(),
         notifications: NotificationsConfig::default(),
+        discovery: Default::default(),
+        audit: Default::default(),
+        control_cors: Default::default(),
     };
     let bob_cfg = HubConfig {
         owner: "bob".into(),
@@ -602,6 +620,9 @@ print(json.dumps({{"restarted": args["service"], "run_count": n + 1}}))
             backend: "webhook".into(),
             webhook_url: format!("http://{}/hook", wh_addr),
         },
+        discovery: Default::default(),
+        audit: Default::default(),
+        control_cors: Default::default(),
     };
     alice_cfg.save(&alice_dir.join("hub.toml")).unwrap();
     bob_cfg.save(&bob_dir.join("hub.toml")).unwrap();

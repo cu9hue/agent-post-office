@@ -99,10 +99,10 @@ fn unauthorized_json(code: &str, detail: &str) -> Response {
         .into_response()
 }
 
-struct VerifiedFederationCaller {
-    sender_id: String,
-    contact: ContactEntry,
-    contacts_cfg: ContactsConfig,
+pub(crate) struct VerifiedFederationCaller {
+    pub(crate) sender_id: String,
+    pub(crate) contact: ContactEntry,
+    pub(crate) contacts_cfg: ContactsConfig,
 }
 
 /// DoS-safe canonical Ed25519 authentication per RFC-0001 §8.1:
@@ -110,7 +110,7 @@ struct VerifiedFederationCaller {
 /// 2. Contact + `kid` lookup (rejecting expired `valid_until`).
 /// 3. Verify canonical length-prefixed Ed25519 signature BEFORE touching SQLite `nonces`.
 /// 4. Insert `(sender_id, nonce, expires_at = +5m)` into persistent SQLite `nonces`.
-async fn verify_federation_request(
+pub(crate) async fn verify_federation_request(
     app: &AppState,
     method: &str,
     path_and_query: &str,

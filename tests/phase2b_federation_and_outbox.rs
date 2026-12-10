@@ -70,6 +70,9 @@ impl HubFixture {
             outbox_max_attempts: 10,
             trusted_proxy_ips: Vec::new(),
             notifications: NotificationsConfig::default(),
+            discovery: Default::default(),
+            audit: Default::default(),
+            control_cors: Default::default(),
         };
         cfg.save(&dir.join("hub.toml")).unwrap();
         let db = Database::open(&db_path).unwrap();

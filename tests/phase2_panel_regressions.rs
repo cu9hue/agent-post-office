@@ -49,6 +49,9 @@ fn make_hub_config(dir: &Path, owner: &str, authority: &str, ctrl_token: &str) -
         outbox_max_attempts: 10,
         trusted_proxy_ips: Vec::new(),
         notifications: NotificationsConfig::default(),
+        discovery: Default::default(),
+        audit: Default::default(),
+        control_cors: Default::default(),
     }
 }
 
@@ -533,6 +536,9 @@ async fn panel_e2e_from_card_auth_fast_lane_retry_reply_release_synthetic_sender
             max_stdout_bytes: 4096,
             rlimit_as_bytes: None,
             rlimit_nproc: None,
+            name: None,
+            description: None,
+            public: false,
         },
     );
     alice_contacts.contacts.insert(
@@ -619,6 +625,9 @@ async fn panel_e2e_from_card_auth_fast_lane_retry_reply_release_synthetic_sender
                 max_stdout_bytes: 4096,
                 rlimit_as_bytes: None,
                 rlimit_nproc: None,
+                name: None,
+                description: None,
+                public: false,
             },
         );
     }

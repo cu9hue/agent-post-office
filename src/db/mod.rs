@@ -1,6 +1,7 @@
 pub mod audit;
 pub mod models;
 pub mod phase2;
+pub mod phase3;
 pub mod schema;
 
 use crate::config::BrokerLimits;
@@ -2332,12 +2333,16 @@ impl Database {
                     })
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
+            drop(a_stmt);
+
+            let usage = crate::db::phase3::summarize_trace_usage_in_tx(conn, &msg.trace_id)?;
 
             Ok(Some(TraceBundle {
                 message: msg,
                 state,
                 transitions,
                 audit_events,
+                usage,
             }))
         })
         .await
@@ -2417,6 +2422,23 @@ impl Database {
     ) -> Result<Option<crate::crypto::AuditCheckpoint>, ApoError> {
         self.read_sync(|conn| {
             write_signed_checkpoint(conn, key, checkpoint_path).map_err(ApoError::Internal)
+        })
+    }
+
+    pub fn write_checkpoint_with_mirror_sync(
+        &self,
+        key: &KeyPair,
+        checkpoint_path: &Path,
+        mirror_path: Option<&Path>,
+    ) -> Result<Option<crate::crypto::AuditCheckpoint>, ApoError> {
+        self.read_sync(|conn| {
+            crate::db::audit::write_signed_checkpoint_with_mirror(
+                conn,
+                key,
+                checkpoint_path,
+                mirror_path,
+            )
+            .map_err(ApoError::Internal)
         })
     }
 }

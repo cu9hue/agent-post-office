@@ -206,6 +206,8 @@ pub struct TraceBundle {
     pub state: MessageState,
     pub transitions: Vec<MessageTransition>,
     pub audit_events: Vec<AuditEvent>,
+    #[serde(default)]
+    pub usage: TraceUsageSummary,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -363,4 +365,145 @@ pub struct FederationInboundResult {
     pub duplicate: bool,
     pub approval: Option<Approval>,
     pub message: Message,
+}
+
+// -----------------------------------------------------------------------------
+// Phase 3 Models: Trace Usage Telemetry & Control Plane Views
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TraceUsageInput {
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub input_tokens: i64,
+    #[serde(default)]
+    pub output_tokens: i64,
+    #[serde(default)]
+    pub cost_usd: f64,
+}
+
+impl TraceUsageInput {
+    pub fn validate(&self) -> Result<(), ApoError> {
+        if self.input_tokens < 0 {
+            return Err(ApoError::BadRequest(
+                "usage.input_tokens must be non-negative".to_string(),
+            ));
+        }
+        if self.output_tokens < 0 {
+            return Err(ApoError::BadRequest(
+                "usage.output_tokens must be non-negative".to_string(),
+            ));
+        }
+        if !self.cost_usd.is_finite() || self.cost_usd < 0.0 {
+            return Err(ApoError::BadRequest(
+                "usage.cost_usd must be finite and non-negative".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TraceUsageRecord {
+    pub id: String,
+    pub trace_id: String,
+    pub message_id: Option<String>,
+    pub agent_id: String,
+    pub model: Option<String>,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cost_usd: f64,
+    pub recorded_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TraceUsageBreakdown {
+    pub agent_id: String,
+    pub model: Option<String>,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cost_usd: f64,
+    pub entries: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TraceUsageSummary {
+    pub total_input_tokens: i64,
+    pub total_output_tokens: i64,
+    pub total_cost_usd: f64,
+    pub breakdown: Vec<TraceUsageBreakdown>,
+    pub records: Vec<TraceUsageRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessageWithState {
+    pub message: Message,
+    pub state: MessageState,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TraceDetail {
+    pub trace_id: String,
+    pub messages: Vec<MessageWithState>,
+    pub transitions: Vec<MessageTransition>,
+    pub approvals: Vec<Approval>,
+    pub outbox: Vec<OutboxItem>,
+    pub audit_events: Vec<AuditEvent>,
+    pub usage: TraceUsageSummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThreadSummary {
+    pub thread: Thread,
+    pub participants: Vec<String>,
+    pub message_count: i64,
+    pub latest_message: Option<Message>,
+    pub latest_state: Option<String>,
+    pub trust_tiers: Vec<String>,
+    pub lanes: Vec<String>,
+    pub total_input_tokens: i64,
+    pub total_output_tokens: i64,
+    pub total_cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThreadDetail {
+    pub thread: Thread,
+    pub participants: Vec<String>,
+    pub messages: Vec<MessageWithState>,
+    pub usage: TraceUsageSummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ControlPeerInfo {
+    pub agent_id: String,
+    pub addr: String,
+    pub host_id: String,
+    pub machine_label: String,
+    pub tier: String,
+    pub host_revoked: bool,
+    pub runtime: String,
+    pub runtime_sess_id: String,
+    pub tainted: bool,
+    pub seen_cursor: i64,
+    pub cwd: Option<String>,
+    pub git_branch: Option<String>,
+    pub status_summary: Option<String>,
+    pub last_seen_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ControlContactInfo {
+    pub contact_id: String,
+    pub display_name: String,
+    pub kind: String,
+    pub trust_tier: String,
+    pub endpoint: Option<String>,
+    pub public_authority: Option<String>,
+    pub tailscale_login: Option<String>,
+    pub key_ids: Vec<String>,
+    pub allowed_inbound_fast_lane_handlers: Vec<String>,
+    pub remote_fast_lane_handlers: Vec<String>,
+    pub circuit_breaker: CircuitBreaker,
 }

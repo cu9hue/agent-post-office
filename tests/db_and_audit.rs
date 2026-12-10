@@ -50,11 +50,17 @@ fn schema_has_all_16_tables_7_indexes_and_wal_mode() {
         "stream_events",
         "stream_meta",
         "halts",
+        "trace_usage",
     ];
     for t in expected_tables {
         assert!(tables.contains(&t.to_string()), "missing table: {}", t);
     }
-    assert_eq!(tables.len(), 16, "expected exactly 16 tables, got {:?}", tables);
+    assert_eq!(
+        tables.len(),
+        17,
+        "expected 16 core tables + trace_usage (17 total), got {:?}",
+        tables
+    );
 
     let mut idx_stmt = conn
         .prepare("SELECT name FROM sqlite_master WHERE type='index' AND name LIKE 'idx_%'")
@@ -75,11 +81,12 @@ fn schema_has_all_16_tables_7_indexes_and_wal_mode() {
         "idx_approvals_pending",
         "idx_approvals_message_id",
         "idx_nonces_expires",
+        "idx_trace_usage_trace",
     ];
     for idx in expected_indexes {
         assert!(indexes.contains(&idx.to_string()), "missing index: {}", idx);
     }
-    assert_eq!(indexes.len(), 9);
+    assert_eq!(indexes.len(), 10);
 }
 
 #[tokio::test]

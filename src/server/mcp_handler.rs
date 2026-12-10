@@ -1,5 +1,5 @@
 use crate::crypto::normalize_public_authority;
-use crate::db::models::{ApoError, ContactPeerInfo, Host};
+use crate::db::models::{ApoError, ContactPeerInfo, Host, TraceUsageInput};
 use crate::policy::{frame_untrusted_message, parse_address, Tier};
 use crate::server::ui::dispatch_approval_webhook;
 use crate::server::AppState;
@@ -112,7 +112,17 @@ pub fn mcp_tools_schema() -> Value {
                         "thread_id": { "type": "string" },
                         "client_msg_id": { "type": "string", "description": "Idempotency key to prevent duplicate sends" },
                         "ttl_seconds": { "type": "integer" },
-                        "structured_json": { "type": "string" }
+                        "structured_json": { "type": "string" },
+                        "usage": {
+                            "type": "object",
+                            "description": "Optional token & cost telemetry correlated to this message's trace_id",
+                            "properties": {
+                                "model": { "type": "string" },
+                                "input_tokens": { "type": "integer", "minimum": 0 },
+                                "output_tokens": { "type": "integer", "minimum": 0 },
+                                "cost_usd": { "type": "number", "minimum": 0 }
+                            }
+                        }
                     }
                 }
             },
@@ -154,7 +164,17 @@ pub fn mcp_tools_schema() -> Value {
                         "body": { "type": "string" },
                         "client_msg_id": { "type": "string" },
                         "fence_token": { "type": "string", "description": "Required when auto-acking a leased message from check_inbox" },
-                        "ttl_seconds": { "type": "integer" }
+                        "ttl_seconds": { "type": "integer" },
+                        "usage": {
+                            "type": "object",
+                            "description": "Optional token & cost telemetry correlated to this reply's trace_id",
+                            "properties": {
+                                "model": { "type": "string" },
+                                "input_tokens": { "type": "integer", "minimum": 0 },
+                                "output_tokens": { "type": "integer", "minimum": 0 },
+                                "cost_usd": { "type": "number", "minimum": 0 }
+                            }
+                        }
                     }
                 }
             },
@@ -235,6 +255,52 @@ pub async fn handle_mcp_rpc(
         "tools/list" => JsonRpcResponse::ok(req.id, mcp_tools_schema()),
         "tools/call" => handle_tool_call(state, host, req.id, req.params).await,
         other => JsonRpcResponse::err(req.id, -32601, format!("method not found: {}", other), None),
+    }
+}
+
+fn parse_optional_usage(args: &Value) -> Result<Option<TraceUsageInput>, ApoError> {
+    let Some(val) = args.get("usage").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let parsed: TraceUsageInput = serde_json::from_value(val.clone())
+        .map_err(|e| ApoError::BadRequest(format!("invalid 'usage' object: {}", e)))?;
+    parsed.validate()?;
+    Ok(Some(parsed))
+}
+
+async fn maybe_record_mcp_usage(
+    state: &AppState,
+    host_id: &str,
+    agent_id: &str,
+    trace_id: &str,
+    message_id: &str,
+    was_duplicate: bool,
+    usage: Option<TraceUsageInput>,
+) {
+    if was_duplicate {
+        return;
+    }
+    if let Some(u) = usage {
+        if let Err(e) = state
+            .db
+            .record_trace_usage(
+                host_id.to_string(),
+                agent_id.to_string(),
+                None,
+                trace_id.to_string(),
+                Some(message_id.to_string()),
+                u,
+            )
+            .await
+        {
+            tracing::warn!(
+                trace_id = %trace_id,
+                message_id = %message_id,
+                agent_id = %agent_id,
+                "failed to record optional MCP usage: {}",
+                e
+            );
+        }
     }
 }
 
@@ -396,6 +462,12 @@ async fn handle_tool_call(
                 .get("ttl_seconds")
                 .and_then(|v| v.as_i64())
                 .unwrap_or(state.config.default_msg_ttl_secs);
+            let usage = match parse_optional_usage(&args) {
+                Ok(u) => u,
+                Err(e) => return JsonRpcResponse::from_apo_error(id, e),
+            };
+            let usage_host_id = authed_host.host_id.clone();
+            let usage_agent_id = session.agent_id.clone();
 
             // Check if `to` matches an allowlisted contact in contacts.yaml
             let contacts_cfg = state.load_contacts().await;
@@ -446,6 +518,16 @@ async fn handle_tool_call(
                         .await
                     {
                         Ok(res) => {
+                            maybe_record_mcp_usage(
+                                &state,
+                                &usage_host_id,
+                                &usage_agent_id,
+                                &res.message.trace_id,
+                                &res.message.id,
+                                res.was_duplicate,
+                                usage,
+                            )
+                            .await;
                             if let Some(ref apr) = res.approval {
                                 dispatch_approval_webhook(&state, apr, &res.message);
                             }
@@ -517,6 +599,16 @@ async fn handle_tool_call(
                         .await
                     {
                         Ok(res) => {
+                            maybe_record_mcp_usage(
+                                &state,
+                                &usage_host_id,
+                                &usage_agent_id,
+                                &res.message.trace_id,
+                                &res.message.id,
+                                res.was_duplicate,
+                                usage,
+                            )
+                            .await;
                             if res.outbox_id.is_some() {
                                 state.wake_outbox();
                             }
@@ -569,6 +661,16 @@ async fn handle_tool_call(
                 .await
             {
                 Ok(res) => {
+                    maybe_record_mcp_usage(
+                        &state,
+                        &usage_host_id,
+                        &usage_agent_id,
+                        &res.message.trace_id,
+                        &res.message.id,
+                        res.was_duplicate,
+                        usage,
+                    )
+                    .await;
                     let structured = json!({
                         "message_id": res.message.id,
                         "thread_id": res.message.thread_id,
@@ -748,6 +850,12 @@ async fn handle_tool_call(
                 .get("ttl_seconds")
                 .and_then(|v| v.as_i64())
                 .unwrap_or(state.config.default_msg_ttl_secs);
+            let usage = match parse_optional_usage(&args) {
+                Ok(u) => u,
+                Err(e) => return JsonRpcResponse::from_apo_error(id, e),
+            };
+            let usage_host_id = authed_host.host_id.clone();
+            let usage_agent_id = session.agent_id.clone();
 
             // If replying to an inbound federated message on a tainted thread, route through
             // mandatory human `reply_release` approval (RFC-0001 §7.2).
@@ -775,6 +883,16 @@ async fn handle_tool_call(
                             .await
                         {
                             Ok(res) => {
+                                maybe_record_mcp_usage(
+                                    &state,
+                                    &usage_host_id,
+                                    &usage_agent_id,
+                                    &res.message.trace_id,
+                                    &res.message.id,
+                                    res.was_duplicate,
+                                    usage,
+                                )
+                                .await;
                                 if let Some(ref apr) = res.approval {
                                     dispatch_approval_webhook(&state, apr, &res.message);
                                 }
@@ -822,6 +940,16 @@ async fn handle_tool_call(
                 .await
             {
                 Ok(res) => {
+                    maybe_record_mcp_usage(
+                        &state,
+                        &usage_host_id,
+                        &usage_agent_id,
+                        &res.message.trace_id,
+                        &res.message.id,
+                        res.was_duplicate,
+                        usage,
+                    )
+                    .await;
                     let structured = json!({
                         "message_id": res.message.id,
                         "in_reply_to": res.message.in_reply_to,

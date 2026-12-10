@@ -84,6 +84,45 @@ pub fn append_audit_in_tx(
     })
 }
 
+/// Atomically mirror an Ed25519-signed `AuditCheckpoint` into an append-only off-box JSONL file.
+/// Deduplicates by `seq` so repeated calls never duplicate lines, and writes via sibling temp file
+/// + `sync_all` + atomic `rename` with `0600` permissions so sync daemons/verifiers never read partial lines.
+pub fn mirror_checkpoint_to_file(cp: &AuditCheckpoint, mirror_path: &Path) -> Result<bool> {
+    let existing = if mirror_path.exists() {
+        std::fs::read_to_string(mirror_path)
+            .with_context(|| format!("read audit mirror file {}", mirror_path.display()))?
+    } else {
+        String::new()
+    };
+
+    // Deduplicate if this exact seq is already present in the mirror file.
+    for line in existing.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(prev_cp) = serde_json::from_str::<AuditCheckpoint>(trimmed) {
+            if prev_cp.seq == cp.seq && prev_cp.event_hash == cp.event_hash {
+                return Ok(false);
+            }
+            if prev_cp.seq < cp.seq {
+                break;
+            }
+        }
+    }
+
+    let mut combined = existing;
+    if !combined.is_empty() && !combined.ends_with('\n') {
+        combined.push('\n');
+    }
+    combined.push_str(&serde_json::to_string(cp)?);
+    combined.push('\n');
+
+    crate::crypto::write_secret_file_0600(mirror_path, combined.as_bytes())
+        .with_context(|| format!("atomically mirror checkpoint to {}", mirror_path.display()))?;
+    Ok(true)
+}
+
 /// Append an Ed25519-signed checkpoint of the latest audit row to the drop-copy JSONL sink.
 /// Skips writing a duplicate checkpoint when the last checkpoint already covers `latest_seq`.
 pub fn write_signed_checkpoint(
@@ -135,6 +174,20 @@ pub fn write_signed_checkpoint(
     file.sync_all()?;
     let _ = set_file_mode_0600(checkpoint_path);
     Ok(Some(cp))
+}
+
+/// Write signed checkpoint to local sink and, when configured, atomically mirror to `mirror_path`.
+pub fn write_signed_checkpoint_with_mirror(
+    conn: &Connection,
+    key: &KeyPair,
+    checkpoint_path: &Path,
+    mirror_path: Option<&Path>,
+) -> Result<Option<AuditCheckpoint>> {
+    let maybe_cp = write_signed_checkpoint(conn, key, checkpoint_path)?;
+    if let (Some(ref cp), Some(mp)) = (&maybe_cp, mirror_path) {
+        mirror_checkpoint_to_file(cp, mp)?;
+    }
+    Ok(maybe_cp)
 }
 
 /// Verify the entire `audit_events` hash chain and optional Ed25519-signed drop-copy checkpoints.

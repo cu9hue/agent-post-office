@@ -67,6 +67,9 @@ async fn tier_acl_thread_acl_list_peers_taint_rate_limit_and_control_plane_isola
         outbox_max_attempts: 10,
         trusted_proxy_ips: Vec::new(),
         notifications: Default::default(),
+        discovery: Default::default(),
+        audit: Default::default(),
+        control_cors: Default::default(),
     };
 
     let db = Database::open(&db_path).unwrap();

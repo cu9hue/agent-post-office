@@ -122,6 +122,9 @@ async fn tier0_zero_install_mint_gate_prefetch_safe_get_atomic_post_pin_fallback
         outbox_max_attempts: 10,
         trusted_proxy_ips: Vec::new(),
         notifications: NotificationsConfig::default(),
+        discovery: Default::default(),
+        audit: Default::default(),
+        control_cors: Default::default(),
     };
 
     let db = Database::open(&db_path).unwrap();

@@ -182,6 +182,19 @@ CREATE TABLE IF NOT EXISTS halts (
     halted_at           TEXT NOT NULL
 );
 
+-- Phase 3 additive telemetry table: token & cost correlation per trace_id
+CREATE TABLE IF NOT EXISTS trace_usage (
+    id                  TEXT PRIMARY KEY,
+    trace_id            TEXT NOT NULL,
+    message_id          TEXT,
+    agent_id            TEXT NOT NULL,
+    model               TEXT,
+    input_tokens        INTEGER NOT NULL DEFAULT 0,
+    output_tokens       INTEGER NOT NULL DEFAULT 0,
+    cost_usd            REAL NOT NULL DEFAULT 0.0,
+    recorded_at         TEXT NOT NULL
+);
+
 -- Operational indexes
 CREATE INDEX IF NOT EXISTS idx_outbox_due          ON outbox(status, next_retry_at);
 CREATE INDEX IF NOT EXISTS idx_outbox_message_id   ON outbox(message_id);
@@ -192,6 +205,7 @@ CREATE INDEX IF NOT EXISTS idx_stream_host_seq     ON stream_events(target_host_
 CREATE INDEX IF NOT EXISTS idx_approvals_pending   ON approvals(decision, created_at);
 CREATE INDEX IF NOT EXISTS idx_approvals_message_id ON approvals(message_id);
 CREATE INDEX IF NOT EXISTS idx_nonces_expires      ON nonces(expires_at);
+CREATE INDEX IF NOT EXISTS idx_trace_usage_trace   ON trace_usage(trace_id, recorded_at);
 
 -- Immutability / append-only triggers
 CREATE TRIGGER IF NOT EXISTS trg_messages_no_update
