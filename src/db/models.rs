@@ -371,6 +371,34 @@ pub struct FederationInboundResult {
 // Phase 3 Models: Trace Usage Telemetry & Control Plane Views
 // -----------------------------------------------------------------------------
 
+pub const MAX_USAGE_COST_USD_PER_RECORD: f64 = 1e9;
+pub const MAX_USAGE_TOTAL_COST_USD: f64 = 1e15;
+pub const MAX_USAGE_MODEL_LEN: usize = 256;
+
+/// Saturating, finite non-negative addition for aggregated USD cost sums so JSON serialization
+/// can never produce `null` (from `Infinity` or `NaN`).
+pub fn saturating_add_cost_usd(acc: f64, delta: f64) -> f64 {
+    let base = if acc.is_finite() && acc >= 0.0 {
+        acc.min(MAX_USAGE_TOTAL_COST_USD)
+    } else if acc.is_infinite() && acc.is_sign_positive() {
+        MAX_USAGE_TOTAL_COST_USD
+    } else {
+        0.0
+    };
+    if delta.is_infinite() && delta.is_sign_positive() {
+        return MAX_USAGE_TOTAL_COST_USD;
+    }
+    if !delta.is_finite() || delta <= 0.0 {
+        return base;
+    }
+    let sum = base + delta;
+    if sum.is_finite() {
+        sum.min(MAX_USAGE_TOTAL_COST_USD)
+    } else {
+        MAX_USAGE_TOTAL_COST_USD
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TraceUsageInput {
     #[serde(default)]
@@ -395,10 +423,22 @@ impl TraceUsageInput {
                 "usage.output_tokens must be non-negative".to_string(),
             ));
         }
-        if !self.cost_usd.is_finite() || self.cost_usd < 0.0 {
-            return Err(ApoError::BadRequest(
-                "usage.cost_usd must be finite and non-negative".to_string(),
-            ));
+        if !self.cost_usd.is_finite()
+            || self.cost_usd < 0.0
+            || self.cost_usd > MAX_USAGE_COST_USD_PER_RECORD
+        {
+            return Err(ApoError::BadRequest(format!(
+                "usage.cost_usd must be finite, non-negative, and <= {}",
+                MAX_USAGE_COST_USD_PER_RECORD
+            )));
+        }
+        if let Some(ref model) = self.model {
+            if model.len() > MAX_USAGE_MODEL_LEN {
+                return Err(ApoError::BadRequest(format!(
+                    "usage.model length must be <= {} bytes",
+                    MAX_USAGE_MODEL_LEN
+                )));
+            }
         }
         Ok(())
     }

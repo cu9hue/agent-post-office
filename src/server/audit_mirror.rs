@@ -1,6 +1,9 @@
 use crate::crypto::{normalize_public_authority, AuditCheckpoint};
 use crate::server::federation::build_signed_federation_headers;
-use crate::server::ui::is_blocked_ip;
+use crate::server::ui::{
+    is_blocked_ip_with_opts, is_blocked_resolved_ip, is_disallowed_metadata_domain,
+    is_loopback_domain,
+};
 use crate::server::AppState;
 use std::net::IpAddr;
 use std::sync::atomic::Ordering;
@@ -9,16 +12,31 @@ use std::time::Duration;
 
 const MIRROR_MAX_ATTEMPTS: usize = 4;
 const MIRROR_BACKOFF_MS: [u64; 3] = [150, 400, 1000];
+const MIRROR_DNS_TIMEOUT: Duration = Duration::from_secs(5);
+const MIRROR_SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Validate `[audit].mirror_webhook_url` for SSRF safety (default: blocks RFC1918/ULA/CGNAT).
+pub fn validate_mirror_webhook_url(raw: &str) -> Result<url::Url, String> {
+    validate_mirror_webhook_url_with_opts(raw, false)
+}
 
 /// Validate `[audit].mirror_webhook_url` for SSRF safety:
 /// - Requires `https://` for all non-loopback targets (`http://` allowed ONLY for loopback
 ///   `127.0.0.1`, `[::1]`, or `localhost` to support local receivers and integration tests).
-/// - Rejects link-local / cloud metadata IPs (`169.254.0.0/16`, `::ffff:169.254.0.0/112`,
-///   `fe80::/10`, `fd00:ec2::254`, `0.0.0.0`, `::`, broadcast, multicast) and `*.internal` /
-///   `metadata.google.internal` domains.
-pub fn validate_mirror_webhook_url(raw: &str) -> Result<url::Url, String> {
+/// - Rejects embedded URL userinfo (`username`/`password`).
+/// - Rejects link-local / cloud metadata IPs (`169.254.0.0/16`, `100.100.100.200`, `0.0.0.0/8`,
+///   IPv4-mapped/compatible IPv6 via `v6.to_ipv4()`, NAT64 `64:ff9b::/96`, `fe80::/10`, `fec0::/10`,
+///   `fd00:ec2::254`, `::`, broadcast, multicast) and `*.internal` domains (trailing dots normalized).
+/// - Blocks RFC1918, ULA (`fc00::/7`), and CGNAT (`100.64.0.0/10`) unless `allow_private` is `true`.
+pub fn validate_mirror_webhook_url_with_opts(
+    raw: &str,
+    allow_private: bool,
+) -> Result<url::Url, String> {
     let parsed =
         url::Url::parse(raw.trim()).map_err(|e| format!("invalid mirror_webhook_url: {}", e))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("disallowed userinfo in mirror_webhook_url".to_string());
+    }
     let Some(host) = parsed.host() else {
         return Err("mirror_webhook_url missing host".to_string());
     };
@@ -26,7 +44,7 @@ pub fn validate_mirror_webhook_url(raw: &str) -> Result<url::Url, String> {
     let is_loopback_host = match &host {
         url::Host::Ipv4(ip) => ip.is_loopback(),
         url::Host::Ipv6(ip) => ip.is_loopback(),
-        url::Host::Domain(dom) => dom.eq_ignore_ascii_case("localhost"),
+        url::Host::Domain(dom) => is_loopback_domain(dom),
     };
 
     match parsed.scheme() {
@@ -44,18 +62,17 @@ pub fn validate_mirror_webhook_url(raw: &str) -> Result<url::Url, String> {
 
     match host {
         url::Host::Ipv4(ip) => {
-            if is_blocked_ip(IpAddr::V4(ip)) {
+            if is_blocked_ip_with_opts(IpAddr::V4(ip), allow_private) {
                 return Err(format!("disallowed mirror_webhook_url IPv4 address {}", ip));
             }
         }
         url::Host::Ipv6(ip) => {
-            if is_blocked_ip(IpAddr::V6(ip)) {
+            if is_blocked_ip_with_opts(IpAddr::V6(ip), allow_private) {
                 return Err(format!("disallowed mirror_webhook_url IPv6 address {}", ip));
             }
         }
         url::Host::Domain(dom) => {
-            let lower = dom.to_ascii_lowercase();
-            if lower == "metadata.google.internal" || lower.ends_with(".internal") {
+            if is_disallowed_metadata_domain(dom) {
                 return Err(format!("disallowed metadata domain {}", dom));
             }
         }
@@ -73,21 +90,23 @@ fn target_authority_from_url(url: &url::Url) -> String {
     normalize_public_authority(&raw)
 }
 
-fn path_and_query_from_url(url: &url::Url) -> String {
+/// Preserve empty queries (`Some("")`) as `"{path}?"` so the signing preimage matches the wire URI.
+pub fn path_and_query_from_url(url: &url::Url) -> String {
     match url.query() {
-        Some(q) if !q.is_empty() => format!("{}?{}", url.path(), q),
-        _ => url.path().to_string(),
+        Some(q) => format!("{}?{}", url.path(), q),
+        None => url.path().to_string(),
     }
 }
 
 /// Deliver one canonical Ed25519-signed `POST` of an `AuditCheckpoint` to an SSRF-validated
-/// `mirror_webhook_url`, pinning resolved DNS addresses to defeat DNS rebinding.
+/// `mirror_webhook_url`, timing out DNS and pinning all resolved addresses to defeat DNS rebinding.
 pub async fn deliver_checkpoint_webhook_once(
     app: &AppState,
     raw_url: &str,
     cp: &AuditCheckpoint,
 ) -> Result<(), String> {
-    let parsed_url = validate_mirror_webhook_url(raw_url)?;
+    let allow_private = app.config.audit.allow_private_webhook_ips;
+    let parsed_url = validate_mirror_webhook_url_with_opts(raw_url, allow_private)?;
     let raw_body =
         serde_json::to_vec(cp).map_err(|e| format!("serialize checkpoint JSON: {}", e))?;
 
@@ -118,24 +137,32 @@ pub async fn deliver_checkpoint_webhook_once(
     let client = match parsed_url.host() {
         Some(url::Host::Domain(domain)) => {
             let port = parsed_url.port_or_known_default().unwrap_or(443);
-            let addrs: Vec<_> = tokio::net::lookup_host((domain, port))
-                .await
-                .map_err(|e| format!("DNS lookup failed for {}: {}", domain, e))?
-                .collect();
+            let is_loopback_host = is_loopback_domain(domain);
+            let addrs: Vec<_> = tokio::time::timeout(
+                MIRROR_DNS_TIMEOUT,
+                tokio::net::lookup_host((domain, port)),
+            )
+            .await
+            .map_err(|_| format!("DNS lookup timed out for {}", domain))?
+            .map_err(|e| format!("DNS lookup failed for {}: {}", domain, e))?
+            .collect();
             if addrs.is_empty() {
                 return Err(format!("DNS returned no addresses for {}", domain));
             }
-            if let Some(bad) = addrs.iter().find(|a| is_blocked_ip(a.ip())) {
+            if let Some(bad) = addrs
+                .iter()
+                .find(|a| is_blocked_resolved_ip(a.ip(), is_loopback_host, allow_private))
+            {
                 return Err(format!(
                     "blocked mirror_webhook_url DNS resolution to disallowed IP {}",
                     bad.ip()
                 ));
             }
-            let pinned = addrs[0];
             reqwest::Client::builder()
                 .timeout(Duration::from_secs(5))
                 .redirect(reqwest::redirect::Policy::none())
-                .resolve(domain, pinned)
+                .no_proxy()
+                .resolve_to_addrs(domain, &addrs)
                 .build()
                 .map_err(|e| format!("build pinned HTTP client: {}", e))?
         }
@@ -161,59 +188,195 @@ pub async fn deliver_checkpoint_webhook_once(
     Ok(())
 }
 
-/// Spawn a non-blocking, retry-with-backoff signed POST delivery of `cp` to `[audit].mirror_webhook_url`.
-/// Outages or SSRF rejections never stall `apo serve`.
-pub fn dispatch_checkpoint_webhook(app: &Arc<AppState>, cp: AuditCheckpoint) {
-    let Some(raw_url) = app
-        .config
+fn configured_mirror_webhook_url(app: &AppState) -> Option<String> {
+    app.config
         .audit
         .mirror_webhook_url
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from)
-    else {
+}
+
+/// Queue the latest `AuditCheckpoint` for delivery by the dedicated background mirror worker
+/// via `tokio::sync::watch` (never spawns unbounded tasks and never contends with approval webhooks).
+pub fn dispatch_checkpoint_webhook(app: &Arc<AppState>, cp: AuditCheckpoint) {
+    let Some(raw_url) = configured_mirror_webhook_url(app) else {
         return;
     };
 
-    // Fast-fail SSRF check before spawning retries.
-    if let Err(reason) = validate_mirror_webhook_url(&raw_url) {
-        tracing::warn!(seq = cp.seq, "skipping unsafe audit mirror_webhook_url: {}", reason);
+    if let Err(reason) =
+        validate_mirror_webhook_url_with_opts(&raw_url, app.config.audit.allow_private_webhook_ips)
+    {
+        tracing::warn!(
+            seq = cp.seq,
+            "skipping unsafe audit mirror_webhook_url: {}",
+            reason
+        );
         return;
     }
 
-    // Deduplicate: skip if we already delivered or queued this exact seq or higher.
     let prev = app.last_mirrored_webhook_seq.load(Ordering::Acquire);
     if cp.seq <= prev {
         return;
     }
 
-    let app_clone = app.clone();
-    tokio::spawn(async move {
-        let Ok(_permit) = app_clone.webhook_semaphore.clone().acquire_owned().await else {
-            return;
-        };
+    // Monotonically publish only strictly newer checkpoints to prevent out-of-order regressions.
+    app.audit_mirror_tx.send_if_modified(|slot| {
+        if slot.as_ref().is_some_and(|existing| existing.seq >= cp.seq) {
+            return false;
+        }
+        *slot = Some(cp);
+        true
+    });
+}
 
-        for attempt in 0..MIRROR_MAX_ATTEMPTS {
-            match deliver_checkpoint_webhook_once(&app_clone, &raw_url, &cp).await {
-                Ok(()) => {
-                    app_clone
-                        .last_mirrored_webhook_seq
-                        .fetch_max(cp.seq, Ordering::AcqRel);
-                    return;
+/// Dedicated background worker that delivers the latest `AuditCheckpoint` from `app.audit_mirror_tx`
+/// in strictly monotonic order, stops cleanly on `shutdown_rx`, and flushes the final checkpoint on shutdown.
+pub fn spawn_audit_mirror_worker(
+    app: Arc<AppState>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut cp_rx = app.audit_mirror_tx.subscribe();
+
+        'worker: loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+
+            let maybe_cp = cp_rx.borrow_and_update().clone();
+            let Some(cp) = maybe_cp else {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break 'worker,
+                    res = cp_rx.changed() => {
+                        if res.is_err() {
+                            break 'worker;
+                        }
+                        continue 'worker;
+                    }
                 }
-                Err(err) => {
-                    tracing::warn!(
-                        seq = cp.seq,
-                        attempt = attempt + 1,
-                        "audit checkpoint mirror webhook delivery failed: {}",
-                        err
-                    );
-                    if let Some(&delay_ms) = MIRROR_BACKOFF_MS.get(attempt) {
-                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            };
+
+            if cp.seq <= app.last_mirrored_webhook_seq.load(Ordering::Acquire) {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break 'worker,
+                    res = cp_rx.changed() => {
+                        if res.is_err() {
+                            break 'worker;
+                        }
+                        continue 'worker;
+                    }
+                }
+            }
+
+            let Some(raw_url) = configured_mirror_webhook_url(&app) else {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break 'worker,
+                    res = cp_rx.changed() => {
+                        if res.is_err() {
+                            break 'worker;
+                        }
+                        continue 'worker;
+                    }
+                }
+            };
+
+            for attempt in 0..MIRROR_MAX_ATTEMPTS {
+                if *shutdown_rx.borrow() {
+                    break 'worker;
+                }
+                match deliver_checkpoint_webhook_once(&app, &raw_url, &cp).await {
+                    Ok(()) => {
+                        app.last_mirrored_webhook_seq
+                            .fetch_max(cp.seq, Ordering::AcqRel);
+                        break;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            seq = cp.seq,
+                            attempt = attempt + 1,
+                            "audit checkpoint mirror webhook delivery failed: {}",
+                            err
+                        );
+                        if let Some(&delay_ms) = MIRROR_BACKOFF_MS.get(attempt) {
+                            tokio::select! {
+                                _ = shutdown_rx.changed() => break 'worker,
+                                res = cp_rx.changed() => {
+                                    if res.is_err() {
+                                        break 'worker;
+                                    }
+                                    // A newer checkpoint arrived during backoff; supersede immediately.
+                                    continue 'worker;
+                                }
+                                _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Wait for a newer checkpoint (or shutdown) before looping again if all retries failed
+            // on the same seq so we don't spin tightly.
+            if cp.seq > app.last_mirrored_webhook_seq.load(Ordering::Acquire) {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break 'worker,
+                    res = cp_rx.changed() => {
+                        if res.is_err() {
+                            break 'worker;
+                        }
                     }
                 }
             }
         }
-    });
+
+        // Flush final checkpoint (local sink + mirror_file + bounded webhook delivery) on shutdown.
+        let final_cp = match app.sync_audit_checkpoint_files_only().await {
+            Ok(cp_opt) => cp_opt,
+            Err(err) => {
+                tracing::warn!("final audit checkpoint flush on shutdown failed: {}", err);
+                cp_rx.borrow().clone()
+            }
+        };
+
+        if let (Some(cp), Some(raw_url)) = (final_cp, configured_mirror_webhook_url(&app)) {
+            if cp.seq > app.last_mirrored_webhook_seq.load(Ordering::Acquire) {
+                if let Err(reason) = validate_mirror_webhook_url_with_opts(
+                    &raw_url,
+                    app.config.audit.allow_private_webhook_ips,
+                ) {
+                    tracing::warn!(
+                        seq = cp.seq,
+                        "skipping final shutdown mirror webhook flush: {}",
+                        reason
+                    );
+                } else {
+                    match tokio::time::timeout(
+                        MIRROR_SHUTDOWN_FLUSH_TIMEOUT,
+                        deliver_checkpoint_webhook_once(&app, &raw_url, &cp),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {
+                            app.last_mirrored_webhook_seq
+                                .fetch_max(cp.seq, Ordering::AcqRel);
+                        }
+                        Ok(Err(err)) => {
+                            tracing::warn!(
+                                seq = cp.seq,
+                                "final shutdown mirror webhook flush failed: {}",
+                                err
+                            );
+                        }
+                        Err(_) => {
+                            tracing::warn!(
+                                seq = cp.seq,
+                                "final shutdown mirror webhook flush timed out"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    })
 }

@@ -67,6 +67,9 @@ pub struct NotificationsConfig {
     pub backend: String, // notifier_app | terminal_notifier | webhook | none
     #[serde(default)]
     pub webhook_url: String,
+    /// Explicitly opt in to RFC1918 / ULA / CGNAT webhook IPs (cloud metadata & link-local remain blocked).
+    #[serde(default)]
+    pub allow_private_webhook_ips: bool,
 }
 
 fn default_notification_backend() -> String {
@@ -82,6 +85,7 @@ impl Default for NotificationsConfig {
         Self {
             backend: default_notification_backend(),
             webhook_url: String::new(),
+            allow_private_webhook_ips: false,
         }
     }
 }
@@ -183,6 +187,9 @@ pub struct AuditMirrorConfig {
     /// Defaults to this hub's own active public key fingerprint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mirror_webhook_recipient_fp: Option<String>,
+    /// Explicitly opt in to RFC1918 / ULA / CGNAT mirror webhook IPs (cloud metadata & link-local remain blocked).
+    #[serde(default)]
+    pub allow_private_webhook_ips: bool,
 }
 
 /// Explicit loopback-only CORS settings for local Control Plane UI development (`[control_cors]`).

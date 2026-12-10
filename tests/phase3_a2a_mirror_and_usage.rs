@@ -458,6 +458,7 @@ async fn offbox_audit_checkpoint_mirror_file_webhook_ssrf_and_verify_cli() {
             mirror_file: Some(mirror_file.to_string_lossy().into()),
             mirror_webhook_url: Some(webhook_url),
             mirror_webhook_recipient_fp: None,
+            allow_private_webhook_ips: false,
         },
         ControlCorsConfig::default(),
     );
@@ -790,6 +791,7 @@ async fn trace_usage_correlation_mcp_host_endpoint_control_api_and_cli_trace() {
         .bearer_auth(&token_b)
         .json(&json!({
             "agent_id": "agent-a",
+            "session_secret": sess_a.session_secret.as_ref().unwrap(),
             "model": "claude-sonnet-4",
             "input_tokens": 999,
             "output_tokens": 1,
@@ -806,6 +808,7 @@ async fn trace_usage_correlation_mcp_host_endpoint_control_api_and_cli_trace() {
         .bearer_auth(&token_a)
         .json(&json!({
             "agent_id": "agent-a",
+            "session_secret": sess_a.session_secret.as_ref().unwrap(),
             "input_tokens": -5,
             "output_tokens": 0,
             "cost_usd": 0.0
@@ -821,6 +824,7 @@ async fn trace_usage_correlation_mcp_host_endpoint_control_api_and_cli_trace() {
         .bearer_auth(&token_a)
         .json(&json!({
             "agent_id": "agent-a",
+            "session_secret": sess_a.session_secret.as_ref().unwrap(),
             "message_id": msg_id,
             "model": "claude-sonnet-4",
             "input_tokens": 300,

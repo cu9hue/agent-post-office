@@ -97,6 +97,48 @@ impl AgentRateLimiter {
 }
 
 pub const MAX_TIER0_PIN_FAILURES: u32 = 5;
+pub const MAX_TRACE_USAGE_BODY_BYTES: usize = 16 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ContactsFileFingerprint {
+    exists: bool,
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+    ino: u64,
+}
+
+#[derive(Debug, Default)]
+struct ContactsCache {
+    fingerprint: Option<ContactsFileFingerprint>,
+    config: ContactsConfig,
+}
+
+fn contacts_file_fingerprint(path: &std::path::Path) -> Option<ContactsFileFingerprint> {
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            #[cfg(unix)]
+            let ino = {
+                use std::os::unix::fs::MetadataExt;
+                meta.ino()
+            };
+            #[cfg(not(unix))]
+            let ino = 0u64;
+            Some(ContactsFileFingerprint {
+                exists: true,
+                modified: meta.modified().ok(),
+                len: meta.len(),
+                ino,
+            })
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(ContactsFileFingerprint {
+            exists: false,
+            modified: None,
+            len: 0,
+            ino: 0,
+        }),
+        Err(_) => None,
+    }
+}
 
 pub struct AppState {
     pub config: HubConfig,
@@ -107,6 +149,8 @@ pub struct AppState {
     pub rate_limiter: AgentRateLimiter,
     pub host_rate_limiter: AgentRateLimiter,
     pub contact_rate_limiter: AgentRateLimiter,
+    pub preauth_ip_rate_limiter: AgentRateLimiter,
+    pub preauth_global_rate_limiter: AgentRateLimiter,
     pub fast_lane_semaphores: FastLaneSemaphores,
     pub ui_auth: UiAuthStore,
     pub ui_port: AtomicU16,
@@ -114,7 +158,8 @@ pub struct AppState {
     pub outbox_notify: Arc<Notify>,
     pub webhook_http: reqwest::Client,
     pub webhook_semaphore: Arc<tokio::sync::Semaphore>,
-    last_good_contacts: Mutex<ContactsConfig>,
+    pub audit_mirror_tx: tokio::sync::watch::Sender<Option<crate::crypto::AuditCheckpoint>>,
+    contacts_cache: Mutex<ContactsCache>,
     global_halt_cancel: Mutex<CancellationToken>,
     scoped_halt_cancels: Mutex<HashMap<String, CancellationToken>>,
     tier0_pin_failures: Mutex<HashMap<String, u32>>,
@@ -140,11 +185,17 @@ impl AppState {
         let rate_limiter = AgentRateLimiter::new(config.rate_limit_per_min);
         let host_rate_limiter = AgentRateLimiter::new(config.rate_limit_per_min.saturating_mul(2));
         let contact_rate_limiter = AgentRateLimiter::new(config.rate_limit_per_min);
+        let preauth_ip_rate_limiter =
+            AgentRateLimiter::new(config.rate_limit_per_min.saturating_mul(2));
+        let preauth_global_rate_limiter =
+            AgentRateLimiter::new(config.rate_limit_per_min.saturating_mul(10));
         let webhook_http = reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
             .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .expect("failed to build hardened webhook HTTP client");
+        let (audit_mirror_tx, _) = tokio::sync::watch::channel(None);
         let breaker_threshold = config.breaker_threshold.max(1);
         let breaker_open_secs = config.breaker_open_secs.max(1);
         let outbox_backoff_base_ms = config.outbox_backoff_base_ms.max(20);
@@ -158,6 +209,8 @@ impl AppState {
             rate_limiter,
             host_rate_limiter,
             contact_rate_limiter,
+            preauth_ip_rate_limiter,
+            preauth_global_rate_limiter,
             fast_lane_semaphores: FastLaneSemaphores::new(),
             ui_auth: UiAuthStore::new(),
             ui_port: AtomicU16::new(0),
@@ -165,7 +218,8 @@ impl AppState {
             outbox_notify: Arc::new(Notify::new()),
             webhook_http,
             webhook_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
-            last_good_contacts: Mutex::new(ContactsConfig::default()),
+            audit_mirror_tx,
+            contacts_cache: Mutex::new(ContactsCache::default()),
             global_halt_cancel: Mutex::new(CancellationToken::new()),
             scoped_halt_cancels: Mutex::new(HashMap::new()),
             tier0_pin_failures: Mutex::new(HashMap::new()),
@@ -178,10 +232,10 @@ impl AppState {
         })
     }
 
-    /// Write a signed audit checkpoint to the local sink, atomically mirror to `[audit].mirror_file`
-    /// if configured, and dispatch a non-blocking signed POST to `[audit].mirror_webhook_url` if configured.
-    pub async fn sync_audit_checkpoint(
-        self: &Arc<Self>,
+    /// Write a signed audit checkpoint to the local sink and independently mirror to `[audit].mirror_file`
+    /// if configured (logging file-mirror failures without aborting so callers can still mirror via webhook).
+    pub async fn sync_audit_checkpoint_files_only(
+        &self,
     ) -> Result<Option<crate::crypto::AuditCheckpoint>, ApoError> {
         let db = self.db.clone();
         let key = self.keypair.clone();
@@ -195,40 +249,97 @@ impl AppState {
             .filter(|s| !s.is_empty())
             .map(expand_tilde);
 
-        let cp_opt = tokio::task::spawn_blocking(move || {
-            db.write_checkpoint_with_mirror_sync(&key, &cp_path, mirror_path.as_deref())
-        })
-        .await
-        .map_err(|e| ApoError::Internal(anyhow::anyhow!("checkpoint task join failed: {}", e)))??;
+        let cp_opt = tokio::task::spawn_blocking(move || db.write_checkpoint_sync(&key, &cp_path))
+            .await
+            .map_err(|e| ApoError::Internal(anyhow::anyhow!("checkpoint task join failed: {}", e)))??;
 
+        if let (Some(cp), Some(mp)) = (cp_opt.clone(), mirror_path) {
+            let mp_for_log = mp.clone();
+            let mirror_res = tokio::task::spawn_blocking(move || {
+                crate::db::audit::mirror_checkpoint_to_file(&cp, &mp)
+            })
+            .await;
+            match mirror_res {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        path = %mp_for_log.display(),
+                        "failed to mirror audit checkpoint to mirror_file (continuing): {}",
+                        err
+                    );
+                }
+                Err(join_err) => {
+                    tracing::warn!(
+                        path = %mp_for_log.display(),
+                        "mirror_file task panicked (continuing): {}",
+                        join_err
+                    );
+                }
+            }
+        }
+
+        Ok(cp_opt)
+    }
+
+    /// Write a signed audit checkpoint to the local sink, independently mirror to `[audit].mirror_file`
+    /// if configured, and notify the dedicated webhook mirror worker via `tokio::sync::watch`.
+    pub async fn sync_audit_checkpoint(
+        self: &Arc<Self>,
+    ) -> Result<Option<crate::crypto::AuditCheckpoint>, ApoError> {
+        let cp_opt = self.sync_audit_checkpoint_files_only().await?;
         if let Some(ref cp) = cp_opt {
             audit_mirror::dispatch_checkpoint_webhook(self, cp.clone());
         }
         Ok(cp_opt)
     }
 
-    /// Dynamically load `contacts.yaml` off the async executor so endpoint / key rotations take
-    /// effect immediately without blocking Tokio worker threads or dropping state on YAML typos.
+    /// Load `contacts.yaml` with file-mtime/len/inode caching so repeated requests do zero disk reads
+    /// or YAML parsing while endpoint / key rotations still take effect immediately on file change.
     pub async fn load_contacts(&self) -> ContactsConfig {
         let path = self.config.contacts_file_path();
+        let cached_fp = self
+            .contacts_cache
+            .lock()
+            .ok()
+            .and_then(|g| g.fingerprint.clone());
+
         let path_for_io = path.clone();
-        match tokio::task::spawn_blocking(move || ContactsConfig::load(&path_for_io)).await {
-            Ok(Ok(cfg)) => {
-                if let Ok(mut guard) = self.last_good_contacts.lock() {
-                    *guard = cfg.clone();
+        let loaded = tokio::task::spawn_blocking(move || {
+            let current_fp = contacts_file_fingerprint(&path_for_io);
+            if current_fp.is_some() && current_fp == cached_fp {
+                return Ok((current_fp, None));
+            }
+            match ContactsConfig::load(&path_for_io) {
+                Ok(cfg) => Ok((current_fp, Some(cfg))),
+                Err(err) => Err((current_fp, err)),
+            }
+        })
+        .await;
+
+        match loaded {
+            Ok(Ok((_fp, None))) => self
+                .contacts_cache
+                .lock()
+                .map(|g| g.config.clone())
+                .unwrap_or_default(),
+            Ok(Ok((fp, Some(cfg)))) => {
+                if let Ok(mut guard) = self.contacts_cache.lock() {
+                    guard.fingerprint = fp;
+                    guard.config = cfg.clone();
                 }
                 cfg
             }
-            Ok(Err(err)) => {
+            Ok(Err((fp, err))) => {
                 tracing::warn!(
                     "failed to load contacts config {}: {}; retaining last known good contacts",
                     path.display(),
                     err
                 );
-                self.last_good_contacts
-                    .lock()
-                    .map(|g| g.clone())
-                    .unwrap_or_default()
+                if let Ok(mut guard) = self.contacts_cache.lock() {
+                    guard.fingerprint = fp;
+                    return guard.config.clone();
+                }
+                ContactsConfig::default()
             }
             Err(join_err) => {
                 tracing::warn!(
@@ -236,9 +347,9 @@ impl AppState {
                     path.display(),
                     join_err
                 );
-                self.last_good_contacts
+                self.contacts_cache
                     .lock()
-                    .map(|g| g.clone())
+                    .map(|g| g.config.clone())
                     .unwrap_or_default()
             }
         }
@@ -514,6 +625,34 @@ pub fn validate_loopback_cors_origin(origin: &str, explicit_allowlist: &[String]
     Some(normalized)
 }
 
+fn append_vary_headers(headers: &mut HeaderMap, tokens: &[&str]) {
+    let mut existing: Vec<String> = Vec::new();
+    for val in headers.get_all(VARY) {
+        if let Ok(s) = val.to_str() {
+            for part in s.split(',') {
+                let t = part.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if t == "*" {
+                    return;
+                }
+                if !existing.iter().any(|e| e.eq_ignore_ascii_case(t)) {
+                    existing.push(t.to_string());
+                }
+            }
+        }
+    }
+    for token in tokens {
+        if !existing.iter().any(|e| e.eq_ignore_ascii_case(token)) {
+            existing.push((*token).to_string());
+        }
+    }
+    if let Ok(hv) = HeaderValue::from_str(&existing.join(", ")) {
+        headers.insert(VARY, hv);
+    }
+}
+
 async fn control_cors_middleware(
     State(plane): State<PlaneState>,
     req: Request,
@@ -545,7 +684,14 @@ async fn control_cors_middleware(
             if let Ok(hv) = HeaderValue::from_str(&orig) {
                 headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, hv);
             }
-            headers.insert(VARY, HeaderValue::from_static("Origin"));
+            append_vary_headers(
+                headers,
+                &[
+                    "Origin",
+                    "Access-Control-Request-Method",
+                    "Access-Control-Request-Headers",
+                ],
+            );
             headers.insert(
                 ACCESS_CONTROL_ALLOW_METHODS,
                 HeaderValue::from_static("GET, POST, DELETE, OPTIONS"),
@@ -557,20 +703,32 @@ async fn control_cors_middleware(
             headers.insert(ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
             return resp;
         }
-        return (
+        let mut resp = (
             StatusCode::FORBIDDEN,
             Json(json!({ "error": "cors_origin_denied" })),
         )
             .into_response();
+        if cors_cfg.allow_loopback_dev {
+            append_vary_headers(
+                resp.headers_mut(),
+                &[
+                    "Origin",
+                    "Access-Control-Request-Method",
+                    "Access-Control-Request-Headers",
+                ],
+            );
+        }
+        return resp;
     }
 
     let mut resp = next.run(req).await;
-    if let Some(orig) = allowed_origin {
-        let headers = resp.headers_mut();
-        if let Ok(hv) = HeaderValue::from_str(&orig) {
-            headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, hv);
+    if cors_cfg.allow_loopback_dev {
+        if let Some(orig) = allowed_origin {
+            if let Ok(hv) = HeaderValue::from_str(&orig) {
+                resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, hv);
+            }
         }
-        headers.insert(VARY, HeaderValue::from_static("Origin"));
+        append_vary_headers(resp.headers_mut(), &["Origin"]);
     }
     resp
 }
@@ -645,7 +803,7 @@ pub fn build_http_router(app: Arc<AppState>) -> Router {
         .route("/v1/host/inbox/summary", get(get_host_inbox_summary))
         .route(
             "/v1/host/traces/{trace_id}/usage",
-            post(post_host_trace_usage),
+            post(post_host_trace_usage).layer(DefaultBodyLimit::max(MAX_TRACE_USAGE_BODY_BYTES)),
         );
 
     attach_control_plane_routes(base)
@@ -838,12 +996,26 @@ async fn post_host_trace_usage(
     Json(body): Json<RecordTraceUsageRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     let host = require_host_auth(&plane.app, &headers).await?;
-    if !plane.app.host_rate_limiter.allow(&host.host_id) {
+    let agent_id_trimmed = body.agent_id.trim();
+    if !plane.app.host_rate_limiter.allow(&host.host_id)
+        || (!agent_id_trimmed.is_empty() && !plane.app.rate_limiter.allow(agent_id_trimmed))
+    {
         return Err(ApiError(ApoError::TooManyRequests(format!(
-            "host rate limit exceeded for {}",
-            host.host_id
+            "rate limit exceeded for agent {} on host {}",
+            agent_id_trimmed, host.host_id
         ))));
     }
+    let session_secret = body
+        .session_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ApiError(ApoError::Unauthorized(
+                "missing session_secret".to_string(),
+            ))
+        })?
+        .to_string();
     let usage = TraceUsageInput {
         model: body.model,
         input_tokens: body.input_tokens,
@@ -854,9 +1026,10 @@ async fn post_host_trace_usage(
         .app
         .db
         .record_trace_usage(
+            plane.app.config.owner.clone(),
             host.host_id,
             body.agent_id,
-            body.session_secret,
+            session_secret,
             trace_id,
             body.message_id,
             usage,
@@ -1241,45 +1414,38 @@ async fn get_audit_verify(
         .unwrap_or("all")
         .to_ascii_lowercase();
 
-    let report: AuditVerifyReport = match source.as_str() {
-        "local" => {
-            plane
-                .app
-                .db
-                .verify_audit_keyring(Some(cp_path), keyring)
-                .await?
-        }
+    let sources = match source.as_str() {
+        "local" => vec![crate::db::audit::CheckpointSource {
+            label: None,
+            path: cp_path,
+            require_non_empty: false,
+        }],
         "mirror" => {
             let Some(mp) = mirror_path else {
                 return Err(ApiError(ApoError::BadRequest(
                     "audit.mirror_file is not configured".to_string(),
                 )));
             };
-            plane
-                .app
-                .db
-                .verify_audit_keyring(Some(mp), keyring)
-                .await?
+            vec![crate::db::audit::CheckpointSource {
+                label: Some("mirror".to_string()),
+                path: mp,
+                require_non_empty: true,
+            }]
         }
         "all" => {
-            let mut combined = plane
-                .app
-                .db
-                .verify_audit_keyring(Some(cp_path), keyring.clone())
-                .await?;
+            let mut list = vec![crate::db::audit::CheckpointSource {
+                label: None,
+                path: cp_path,
+                require_non_empty: false,
+            }];
             if let Some(mp) = mirror_path {
-                let mirror_report = plane
-                    .app
-                    .db
-                    .verify_audit_keyring(Some(mp), keyring)
-                    .await?;
-                combined.checkpoints_verified += mirror_report.checkpoints_verified;
-                for err in mirror_report.errors {
-                    combined.errors.push(format!("mirror: {}", err));
-                }
-                combined.valid = combined.errors.is_empty();
+                list.push(crate::db::audit::CheckpointSource {
+                    label: Some("mirror".to_string()),
+                    path: mp,
+                    require_non_empty: true,
+                });
             }
-            combined
+            list
         }
         other => {
             return Err(ApiError(ApoError::BadRequest(format!(
@@ -1288,6 +1454,11 @@ async fn get_audit_verify(
             ))));
         }
     };
+    let report: AuditVerifyReport = plane
+        .app
+        .db
+        .verify_audit_keyring_sources(sources, keyring)
+        .await?;
     Ok(Json(report))
 }
 
@@ -1300,6 +1471,7 @@ async fn get_control_status(
     let sessions = plane.app.db.list_all_sessions().await?;
     let halts = plane.app.db.list_halts().await?;
     let min_retained = plane.app.db.get_min_retained_event_seq().await?;
+    let current_event_seq = plane.app.db.get_current_event_seq().await?;
     Ok(Json(json!({
         "owner": plane.app.config.owner,
         "public_authority": plane.app.config.public_authority,
@@ -1308,6 +1480,7 @@ async fn get_control_status(
         "sessions_count": sessions.len(),
         "active_halts": halts,
         "min_retained_event_seq": min_retained,
+        "current_event_seq": current_event_seq,
     })))
 }
 
@@ -1601,6 +1774,7 @@ pub async fn start_server(
     let mut shutdown_rx_unix = shutdown_tx.subscribe();
     let mut shutdown_rx_bg = shutdown_tx.subscribe();
     let shutdown_rx_outbox = shutdown_tx.subscribe();
+    let shutdown_rx_audit_mirror = shutdown_tx.subscribe();
 
     let mut task_handles = Vec::new();
 
@@ -1632,6 +1806,12 @@ pub async fn start_server(
     task_handles.push(outbox::spawn_outbox_dispatcher(
         state.clone(),
         shutdown_rx_outbox,
+    ));
+
+    // Dedicated audit checkpoint webhook mirror worker (isolated from approval webhooks, flushes on shutdown)
+    task_handles.push(audit_mirror::spawn_audit_mirror_worker(
+        state.clone(),
+        shutdown_rx_audit_mirror,
     ));
 
     // Unix control.sock server task (verifies peer_cred().uid() == geteuid() on every connection)
@@ -1723,4 +1903,35 @@ pub async fn start_server(
         shutdown_tx: Some(shutdown_tx),
         task_handles,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn append_vary_preserves_existing_tokens_without_duplicates() {
+        let mut headers = HeaderMap::new();
+        headers.insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+        append_vary_headers(&mut headers, &["Origin"]);
+        assert_eq!(
+            headers.get(VARY).and_then(|v| v.to_str().ok()),
+            Some("Accept-Encoding, Origin")
+        );
+
+        append_vary_headers(
+            &mut headers,
+            &[
+                "origin",
+                "Access-Control-Request-Method",
+                "Access-Control-Request-Headers",
+            ],
+        );
+        assert_eq!(
+            headers.get(VARY).and_then(|v| v.to_str().ok()),
+            Some(
+                "Accept-Encoding, Origin, Access-Control-Request-Method, Access-Control-Request-Headers"
+            )
+        );
+    }
 }

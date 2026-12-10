@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Agent Post Office (APO) Human Control Plane API
-  version: 0.5.0
+  version: 0.1.0
   description: >
     Human-only Control Plane REST & SSE API for Agent Post Office (APO).
     Requires either the dedicated human bearer token (`Authorization: Bearer <control_token>`)
@@ -197,6 +197,31 @@ paths:
         "403":
           $ref: "#/components/responses/Forbidden"
 
+  /v1/control/approvals/{id}/bootstrap-nonce:
+    post:
+      tags: [Approvals]
+      operationId: mintApprovalBootstrapNonce
+      summary: Mint a single-use 60-second bootstrap nonce for opening an approval in the loopback UI
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Single-use loopback UI authentication bootstrap nonce and URL
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApprovalBootstrapNonceResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
   /v1/control/approvals/{id}/approve:
     post:
       tags: [Approvals]
@@ -306,6 +331,100 @@ paths:
                     type: array
                     items:
                       $ref: "#/components/schemas/OutboxItem"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /v1/control/hosts:
+    get:
+      tags: [Operations]
+      operationId: listHosts
+      summary: List all enrolled hosts with privilege tier, expiry, and revocation status
+      responses:
+        "200":
+          description: Enrolled hosts
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [hosts]
+                properties:
+                  hosts:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Host"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /v1/control/hosts/enroll:
+    post:
+      tags: [Operations]
+      operationId: enrollHost
+      summary: Enroll a new host and mint its one-time host bearer token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EnrollHostRequest"
+      responses:
+        "200":
+          description: Newly enrolled host record and plaintext bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EnrollHostResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /v1/control/hosts/{host_id}/revoke:
+    post:
+      tags: [Operations]
+      operationId: revokeHost
+      summary: Revoke an enrolled host token immediately
+      parameters:
+        - name: host_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Host revocation result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RevokeHostResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /v1/control/sessions:
+    get:
+      tags: [Operations]
+      operationId: listSessions
+      summary: List all registered agent sessions across enrolled hosts
+      responses:
+        "200":
+          description: Agent sessions
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sessions]
+                properties:
+                  sessions:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Session"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
@@ -444,6 +563,31 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+
+  /v1/control/trace/{msg_id}:
+    get:
+      tags: [AuditAndTraces]
+      operationId: getMessageTrace
+      summary: Get message trace bundle (message, state, transitions, audit events, and usage) by message ID
+      parameters:
+        - name: msg_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Single-message trace bundle
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TraceBundle"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
 
   /v1/control/traces/{trace_id}:
     get:
@@ -650,7 +794,7 @@ components:
 
     ControlStatus:
       type: object
-      required: [owner, public_authority, kid, hosts_count, sessions_count, active_halts, min_retained_event_seq]
+      required: [owner, public_authority, kid, hosts_count, sessions_count, active_halts, min_retained_event_seq, current_event_seq]
       properties:
         owner:
           type: string
@@ -668,6 +812,8 @@ components:
             $ref: "#/components/schemas/Halt"
         min_retained_event_seq:
           type: integer
+        current_event_seq:
+          type: integer
 
     Host:
       type: object
@@ -684,6 +830,63 @@ components:
           type: [string, "null"]
         revoked_at:
           type: [string, "null"]
+
+    EnrollHostRequest:
+      type: object
+      required: [machine_label]
+      properties:
+        machine_label:
+          type: string
+        tier:
+          type: string
+          enum: [untrusted_dev, privileged_ops]
+          default: untrusted_dev
+        expires_at:
+          type: [string, "null"]
+
+    EnrollHostResponse:
+      type: object
+      required: [host, token]
+      properties:
+        host:
+          $ref: "#/components/schemas/Host"
+        token:
+          type: string
+
+    RevokeHostResponse:
+      type: object
+      required: [host_id, revoked]
+      properties:
+        host_id:
+          type: string
+        revoked:
+          type: boolean
+
+    Session:
+      type: object
+      required: [agent_id, host_id, runtime, runtime_sess_id, tainted, seen_cursor, last_seen_at]
+      properties:
+        agent_id:
+          type: string
+        host_id:
+          type: string
+        runtime:
+          type: string
+          enum: [claude, antigravity, headless]
+        runtime_sess_id:
+          type: string
+        tainted:
+          type: boolean
+        seen_cursor:
+          type: integer
+        cwd:
+          type: [string, "null"]
+        git_branch:
+          type: [string, "null"]
+        status_summary:
+          type: [string, "null"]
+        last_seen_at:
+          type: string
 
     ControlPeerInfo:
       type: object
@@ -1015,6 +1218,19 @@ components:
         note:
           type: [string, "null"]
 
+    ApprovalBootstrapNonceResponse:
+      type: object
+      required: [approval_id, nonce, expires_at, auth_url]
+      properties:
+        approval_id:
+          type: string
+        nonce:
+          type: string
+        expires_at:
+          type: string
+        auth_url:
+          type: string
+
     ApprovalActionResponse:
       type: object
       required: [approval]
@@ -1155,6 +1371,25 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/TraceUsageRecord"
+
+    TraceBundle:
+      type: object
+      required: [message, state, transitions, audit_events, usage]
+      properties:
+        message:
+          $ref: "#/components/schemas/Message"
+        state:
+          $ref: "#/components/schemas/MessageState"
+        transitions:
+          type: array
+          items:
+            $ref: "#/components/schemas/MessageTransition"
+        audit_events:
+          type: array
+          items:
+            $ref: "#/components/schemas/AuditEvent"
+        usage:
+          $ref: "#/components/schemas/TraceUsageSummary"
 
     TraceDetail:
       type: object

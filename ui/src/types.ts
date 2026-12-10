@@ -12,6 +12,7 @@ export interface ControlStatus {
   sessions_count: number;
   active_halts: Halt[];
   min_retained_event_seq: number;
+  current_event_seq?: number;
 }
 
 export interface Host {

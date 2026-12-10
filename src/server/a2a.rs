@@ -1,13 +1,14 @@
 use crate::config::{ContactsConfig, FastLaneHandlerConfig};
 use crate::crypto::normalize_public_authority;
-use crate::server::federation::verify_federation_request;
+use crate::server::federation::{check_preauth_rate_limit, verify_federation_request};
 use crate::server::{AppState, PlaneState};
-use axum::extract::State;
+use axum::extract::{ConnectInfo, Extension, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::net::SocketAddr;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -152,9 +153,11 @@ fn skill_from_handler(handler_id: &str, cfg: &FastLaneHandlerConfig) -> A2ASkill
 /// - Never leaks internal `agent_id`s, private sessions, commands, or non-exported routes.
 pub(crate) async fn get_well_known_agent_card(
     State(plane): State<PlaneState>,
+    peer_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
+    let peer_ip = peer_info.map(|Extension(ConnectInfo(addr))| addr.ip());
     let path_and_query = uri
         .path_and_query()
         .map(|pq| pq.as_str())
@@ -166,6 +169,7 @@ pub(crate) async fn get_well_known_agent_card(
     if !public_enabled || attempted_auth {
         let caller = match verify_federation_request(
             &plane.app,
+            peer_ip,
             "GET",
             path_and_query,
             "",
@@ -185,6 +189,10 @@ pub(crate) async fn get_well_known_agent_card(
             public_enabled,
         );
         return (StatusCode::OK, Json(card)).into_response();
+    }
+
+    if let Err(resp) = check_preauth_rate_limit(&plane.app, peer_ip) {
+        return resp;
     }
 
     let contacts_cfg = plane.app.load_contacts().await;

@@ -10,13 +10,14 @@ use crate::policy::sandbox::{
 use crate::server::ui::dispatch_approval_webhook;
 use crate::server::{ApiError, AppState, PlaneState};
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{ConnectInfo, Extension, Path, State};
 use axum::http::header::{CONTENT_TYPE, DATE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::Utc;
 use serde_json::json;
+use std::net::{IpAddr, SocketAddr};
 use std::time::SystemTime;
 
 pub const FEDERATION_MEDIA_TYPE: &str = "application/apo.envelope.v1+json";
@@ -99,6 +100,39 @@ fn unauthorized_json(code: &str, detail: &str) -> Response {
         .into_response()
 }
 
+/// Uniform 401 response for sender/contact/key/signature failures so unauthenticated callers
+/// cannot enumerate allowlisted contacts or active key IDs.
+fn uniform_unauthorized() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({
+            "error": "unauthorized",
+        })),
+    )
+        .into_response()
+}
+
+/// Apply pre-auth per-IP and global rate limiting BEFORE touching contacts.yaml, crypto, or DB.
+pub(crate) fn check_preauth_rate_limit(
+    app: &AppState,
+    peer_ip: Option<IpAddr>,
+) -> Result<(), Response> {
+    let ip_key = peer_ip
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    if !app.preauth_ip_rate_limiter.allow(&ip_key)
+        || !app.preauth_global_rate_limiter.allow("__global__")
+    {
+        tracing::warn!(peer_ip = %ip_key, "pre-auth federation/A2A request rate limited");
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "rate_limited" })),
+        )
+            .into_response());
+    }
+    Ok(())
+}
+
 pub(crate) struct VerifiedFederationCaller {
     pub(crate) sender_id: String,
     pub(crate) contact: ContactEntry,
@@ -106,18 +140,22 @@ pub(crate) struct VerifiedFederationCaller {
 }
 
 /// DoS-safe canonical Ed25519 authentication per RFC-0001 §8.1:
+/// 0. Pre-auth IP + global rate limiting BEFORE disk/crypto/DB.
 /// 1. Timestamp skew (±60s) -> 401 `clock_skew` + authoritative RFC 7231 `Date` header.
-/// 2. Contact + `kid` lookup (rejecting expired `valid_until`).
+/// 2. Contact + `kid` lookup (rejecting expired `valid_until`) -> uniform 401 `unauthorized`.
 /// 3. Verify canonical length-prefixed Ed25519 signature BEFORE touching SQLite `nonces`.
-/// 4. Insert `(sender_id, nonce, expires_at = +5m)` into persistent SQLite `nonces`.
+/// 4. Per-contact rate limit + persistent SQLite `nonces`.
 pub(crate) async fn verify_federation_request(
     app: &AppState,
+    peer_ip: Option<IpAddr>,
     method: &str,
     path_and_query: &str,
     content_type: &str,
     raw_body: &[u8],
     headers: &HeaderMap,
 ) -> Result<VerifiedFederationCaller, Response> {
+    check_preauth_rate_limit(app, peer_ip)?;
+
     let Some(sender_id) = header_str(headers, "x-apo-sender") else {
         return Err(unauthorized_json("missing_header", "missing X-APO-Sender"));
     };
@@ -151,29 +189,20 @@ pub(crate) async fn verify_federation_request(
         )));
     }
 
-    // Step 3: Contact + kid lookup (reject expired valid_until)
+    // Step 3: Contact + kid lookup (reject expired valid_until) with uniform 401 response
     let contacts_cfg = app.load_contacts().await;
     let Some(contact) = contacts_cfg.contacts.get(sender_id).cloned() else {
         tracing::warn!(sender = sender_id, "federation auth rejected: unknown_sender");
-        return Err(unauthorized_json(
-            "unknown_sender",
-            "sender is not in contacts.yaml allowlist",
-        ));
+        return Err(uniform_unauthorized());
     };
     if !contact.is_federated() {
         tracing::warn!(sender = sender_id, "federation auth rejected: contact_not_federated");
-        return Err(unauthorized_json(
-            "contact_not_federated",
-            "sender contact is not a federated peer",
-        ));
+        return Err(uniform_unauthorized());
     }
     let now_utc = utc_now_rfc3339();
     let Some(key) = contact.find_valid_key(key_id, &now_utc) else {
         tracing::warn!(sender = sender_id, kid = key_id, "federation auth rejected: invalid_or_expired_key");
-        return Err(unauthorized_json(
-            "invalid_or_expired_key",
-            "X-APO-Key-Id not found or valid_until expired",
-        ));
+        return Err(uniform_unauthorized());
     };
 
     // Step 4: Verify Ed25519 signature BEFORE touching SQLite `nonces`!
@@ -201,10 +230,7 @@ pub(crate) async fn verify_federation_request(
     }
     if !sig_valid {
         tracing::warn!(sender = sender_id, kid = key_id, "federation auth rejected: invalid_signature");
-        return Err(unauthorized_json(
-            "invalid_signature",
-            "Ed25519 signature verification failed",
-        ));
+        return Err(uniform_unauthorized());
     }
 
     // Step 4b: Per-contact rate limit BEFORE writing to SQLite `nonces` (covers both inbox & tasks).
@@ -252,10 +278,12 @@ pub(crate) async fn verify_federation_request(
 /// Pre-auth hardened `POST /v1/federation/inbox` (RFC-0001 §8.1–8.2).
 pub(crate) async fn post_federation_inbox(
     State(plane): State<PlaneState>,
+    peer_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     uri: Uri,
     headers: HeaderMap,
     raw_body: Bytes,
 ) -> Response {
+    let peer_ip = peer_info.map(|Extension(ConnectInfo(addr))| addr.ip());
     // 1. Hard 64 KiB body limit BEFORE JSON parsing or crypto.
     if raw_body.len() > MAX_FEDERATION_BODY_BYTES {
         return (
@@ -306,6 +334,7 @@ pub(crate) async fn post_federation_inbox(
 
     let caller = match verify_federation_request(
         &plane.app,
+        peer_ip,
         "POST",
         path_and_query,
         content_type_raw,
@@ -572,10 +601,12 @@ pub(crate) async fn post_federation_inbox(
 /// Returns uniform `404` for absent or foreign task IDs.
 pub(crate) async fn get_federation_task(
     State(plane): State<PlaneState>,
+    peer_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(remote_msg_id): Path<String>,
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
+    let peer_ip = peer_info.map(|Extension(ConnectInfo(addr))| addr.ip());
     let path_and_query = uri
         .path_and_query()
         .map(|pq| pq.as_str())
@@ -583,6 +614,7 @@ pub(crate) async fn get_federation_task(
 
     let caller = match verify_federation_request(
         &plane.app,
+        peer_ip,
         "GET",
         path_and_query,
         "",

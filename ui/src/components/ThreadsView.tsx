@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
-import type { ApoControlClient } from '../api';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { isAbortError, type ApoControlClient } from '../api';
 import type { ThreadDetail, ThreadSummary } from '../types';
 import {
   formatTime,
@@ -28,11 +28,21 @@ export function ThreadsView({
   const [loadingList, setLoadingList] = useState(true);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const listReqIdRef = useRef(0);
+  const listAbortRef = useRef<AbortController | null>(null);
 
   const loadThreads = useCallback(async () => {
+    listAbortRef.current?.abort();
+    const controller = new AbortController();
+    listAbortRef.current = controller;
+    const reqId = ++listReqIdRef.current;
+
     try {
       setError(null);
-      const list = await client.listThreads(80);
+      const list = await client.listThreads(80, controller.signal);
+      if (reqId !== listReqIdRef.current || controller.signal.aborted) {
+        return;
+      }
       setThreads(list);
       setSelectedId((prev) => {
         if (prev && list.some((t) => t.thread.thread_id === prev)) {
@@ -41,42 +51,51 @@ export function ThreadsView({
         return list.length > 0 ? list[0].thread.thread_id : null;
       });
     } catch (err) {
+      if (reqId !== listReqIdRef.current || isAbortError(err)) {
+        return;
+      }
       setError(err instanceof Error ? err.message : 'Failed to load threads');
     } finally {
-      setLoadingList(false);
+      if (reqId === listReqIdRef.current) {
+        setLoadingList(false);
+      }
     }
   }, [client]);
 
   useEffect(() => {
     void loadThreads();
+    return () => {
+      listAbortRef.current?.abort();
+    };
   }, [loadThreads, refreshNonce]);
 
   useEffect(() => {
     if (!selectedId) {
       setDetail(null);
+      setLoadingDetail(false);
       return;
     }
-    let cancelled = false;
+    const controller = new AbortController();
     setLoadingDetail(true);
     client
-      .getThread(selectedId)
+      .getThread(selectedId, controller.signal)
       .then((d) => {
-        if (!cancelled) {
+        if (!controller.signal.aborted) {
           setDetail(d);
         }
       })
       .catch((err) => {
-        if (!cancelled) {
+        if (!controller.signal.aborted && !isAbortError(err)) {
           setError(err instanceof Error ? err.message : 'Failed to load thread detail');
         }
       })
       .finally(() => {
-        if (!cancelled) {
+        if (!controller.signal.aborted) {
           setLoadingDetail(false);
         }
       });
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [client, selectedId, refreshNonce]);
 
@@ -176,7 +195,7 @@ export function ThreadsView({
           </div>
 
           <div className="sheet stack-md" aria-live="polite">
-            {!detail || loadingDetail ? (
+            {!detail || detail.thread.thread_id !== selectedId ? (
               <div className="empty-state" role="status">
                 {loadingDetail ? 'Loading thread timeline...' : 'Select a thread to inspect.'}
               </div>

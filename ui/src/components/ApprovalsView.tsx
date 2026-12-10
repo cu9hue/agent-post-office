@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
-import type { ApoControlClient } from '../api';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { isAbortError, type ApoControlClient } from '../api';
 import type { ApprovalActionResponse, ApprovalWithMessage } from '../types';
 import {
   formatTime,
@@ -46,7 +46,10 @@ export function ApprovalsView({
   const [error, setError] = useState<string | null>(null);
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
   const [noteDrafts, setNoteDrafts] = useState<Record<string, string>>({});
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [busyIds, setBusyIds] = useState<Set<string>>(() => new Set());
+  const busyIdsRef = useRef<Set<string>>(new Set());
+  const loadReqIdRef = useRef(0);
+  const loadAbortRef = useRef<AbortController | null>(null);
   const [lastOutcome, setLastOutcome] = useState<{
     kind: 'approved' | 'rejected';
     approvalId: string;
@@ -54,29 +57,51 @@ export function ApprovalsView({
   } | null>(null);
 
   const loadApprovals = useCallback(async () => {
+    loadAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
+    const reqId = ++loadReqIdRef.current;
+
     try {
       setError(null);
-      const list = await client.listApprovals(statusFilter);
+      const list = await client.listApprovals(statusFilter, controller.signal);
+      if (reqId !== loadReqIdRef.current || controller.signal.aborted) {
+        return;
+      }
       setItems(list);
       if (statusFilter === 'pending') {
         onPendingCountChange(list.length);
       } else {
-        const pending = await client.listApprovals('pending');
+        const pending = await client.listApprovals('pending', controller.signal);
+        if (reqId !== loadReqIdRef.current || controller.signal.aborted) {
+          return;
+        }
         onPendingCountChange(pending.length);
       }
     } catch (err) {
+      if (reqId !== loadReqIdRef.current || isAbortError(err)) {
+        return;
+      }
       setError(err instanceof Error ? err.message : 'Failed to load approvals');
     } finally {
-      setLoading(false);
+      if (reqId === loadReqIdRef.current) {
+        setLoading(false);
+      }
     }
   }, [client, statusFilter, onPendingCountChange]);
 
   useEffect(() => {
     void loadApprovals();
+    return () => {
+      loadAbortRef.current?.abort();
+    };
   }, [loadApprovals, refreshNonce]);
 
   const handleApprove = async (item: ApprovalWithMessage) => {
     const id = item.approval.approval_id;
+    if (busyIdsRef.current.has(id)) {
+      return;
+    }
     const reply = (replyDrafts[id] || '').trim();
     const note = (noteDrafts[id] || '').trim();
     if (item.approval.mode === 'human_qa' && !reply) {
@@ -84,7 +109,8 @@ export function ApprovalsView({
       return;
     }
 
-    setBusyId(id);
+    busyIdsRef.current.add(id);
+    setBusyIds(new Set(busyIdsRef.current));
     setError(null);
     try {
       const res = await client.approve(id, {
@@ -96,13 +122,18 @@ export function ApprovalsView({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Approval request failed');
     } finally {
-      setBusyId(null);
+      busyIdsRef.current.delete(id);
+      setBusyIds(new Set(busyIdsRef.current));
     }
   };
 
   const handleReject = async (approvalId: string) => {
+    if (busyIdsRef.current.has(approvalId)) {
+      return;
+    }
     const note = (noteDrafts[approvalId] || '').trim();
-    setBusyId(approvalId);
+    busyIdsRef.current.add(approvalId);
+    setBusyIds(new Set(busyIdsRef.current));
     setError(null);
     try {
       await client.reject(approvalId, note || undefined);
@@ -111,7 +142,8 @@ export function ApprovalsView({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Reject request failed');
     } finally {
-      setBusyId(null);
+      busyIdsRef.current.delete(approvalId);
+      setBusyIds(new Set(busyIdsRef.current));
     }
   };
 
@@ -196,7 +228,7 @@ export function ApprovalsView({
           {items.map((item) => {
             const { approval: apr, message: msg } = item;
             const isPending = apr.decision === 'pending';
-            const isBusy = busyId === apr.approval_id;
+            const isBusy = busyIds.has(apr.approval_id);
             const replyId = `reply-${apr.approval_id}`;
             const noteId = `note-${apr.approval_id}`;
 

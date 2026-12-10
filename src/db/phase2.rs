@@ -51,10 +51,44 @@ impl Database {
         ttl_secs: i64,
         hub_limits: BrokerLimits,
     ) -> Result<Tier0SendResult, ApoError> {
+        self.send_tier0_message_with_usage(
+            owner,
+            sender_session,
+            sender_host,
+            contact_id,
+            body,
+            subject,
+            thread_id,
+            client_msg_id,
+            ttl_secs,
+            hub_limits,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_tier0_message_with_usage(
+        &self,
+        owner: String,
+        sender_session: Session,
+        sender_host: Host,
+        contact_id: String,
+        body: String,
+        subject: Option<String>,
+        thread_id: Option<String>,
+        client_msg_id: Option<String>,
+        ttl_secs: i64,
+        hub_limits: BrokerLimits,
+        usage: Option<TraceUsageInput>,
+    ) -> Result<Tier0SendResult, ApoError> {
         if ttl_secs <= 0 {
             return Err(ApoError::BadRequest(
                 "ttl_secs must be positive".to_string(),
             ));
+        }
+        if let Some(ref u) = usage {
+            u.validate()?;
         }
         let sender_tier = Tier::parse(&sender_host.tier)?;
         let from_addr = format_address(&sender_session.agent_id, &owner);
@@ -344,6 +378,18 @@ impl Database {
 
                 (None, Some(raw_token))
             };
+
+            if let Some(ref u) = usage {
+                let (_, usage_ev) = crate::db::phase3::insert_trace_usage_in_tx(
+                    conn,
+                    &now,
+                    &trace_id,
+                    Some(&msg_id),
+                    &sender_session.agent_id,
+                    u,
+                )?;
+                emitted.push(usage_ev);
+            }
 
             let committed_seq = emitted
                 .last()
@@ -1453,10 +1499,54 @@ impl Database {
         ttl_secs: i64,
         hub_limits: BrokerLimits,
     ) -> Result<OutboundFederatedResult, ApoError> {
+        self.send_outbound_federated_with_usage(
+            owner,
+            sender_session,
+            sender_host,
+            contact_id,
+            to_alias,
+            contact,
+            body,
+            subject,
+            kind,
+            handler_name,
+            structured_json,
+            thread_id,
+            client_msg_id,
+            ttl_secs,
+            hub_limits,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_outbound_federated_with_usage(
+        &self,
+        owner: String,
+        sender_session: Session,
+        sender_host: Host,
+        contact_id: String,
+        to_alias: String,
+        contact: ContactEntry,
+        body: Option<String>,
+        subject: Option<String>,
+        kind: String,
+        handler_name: Option<String>,
+        structured_json: Option<String>,
+        thread_id: Option<String>,
+        client_msg_id: Option<String>,
+        ttl_secs: i64,
+        hub_limits: BrokerLimits,
+        usage: Option<TraceUsageInput>,
+    ) -> Result<OutboundFederatedResult, ApoError> {
         if ttl_secs <= 0 {
             return Err(ApoError::BadRequest(
                 "ttl_secs must be positive".to_string(),
             ));
+        }
+        if let Some(ref u) = usage {
+            u.validate()?;
         }
         let sender_tier = Tier::parse(&sender_host.tier)?;
         if !sender_tier.can_send_external_by_default() {
@@ -1702,6 +1792,20 @@ impl Database {
                 .to_string(),
             )?;
 
+            let mut emitted = vec![ev];
+            if let Some(ref u) = usage {
+                let (_, usage_ev) = crate::db::phase3::insert_trace_usage_in_tx(
+                    conn,
+                    &now,
+                    &trace_id,
+                    Some(&msg_id),
+                    &sender_session.agent_id,
+                    u,
+                )?;
+                emitted.push(usage_ev);
+            }
+
+            let committed_event_seq = emitted.last().map(|e| e.event_seq).unwrap_or(0);
             let message = load_message(conn, &msg_id)?;
             let state = load_message_state(conn, &msg_id)?;
             Ok((
@@ -1710,10 +1814,10 @@ impl Database {
                     state,
                     outbox_id: Some(outbox_id),
                     approval: None,
-                    committed_event_seq: ev.event_seq,
+                    committed_event_seq,
                     was_duplicate: false,
                 },
-                vec![ev],
+                emitted,
             ))
         })
         .await
@@ -1734,10 +1838,42 @@ impl Database {
         ttl_secs: i64,
         hub_limits: BrokerLimits,
     ) -> Result<OutboundFederatedResult, ApoError> {
+        self.queue_federated_reply_release_with_usage(
+            owner,
+            sender_session,
+            in_reply_to,
+            contact_id,
+            body,
+            client_msg_id,
+            fence_token,
+            ttl_secs,
+            hub_limits,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn queue_federated_reply_release_with_usage(
+        &self,
+        owner: String,
+        sender_session: Session,
+        in_reply_to: String,
+        contact_id: String,
+        body: String,
+        client_msg_id: Option<String>,
+        fence_token: Option<String>,
+        ttl_secs: i64,
+        hub_limits: BrokerLimits,
+        usage: Option<TraceUsageInput>,
+    ) -> Result<OutboundFederatedResult, ApoError> {
         if ttl_secs <= 0 {
             return Err(ApoError::BadRequest(
                 "ttl_secs must be positive".to_string(),
             ));
+        }
+        if let Some(ref u) = usage {
+            u.validate()?;
         }
         let from_addr = format_address(&sender_session.agent_id, &owner);
         let client_msg_id = client_msg_id.filter(|s| !s.is_empty());
@@ -2039,6 +2175,20 @@ impl Database {
                     })
                     .to_string(),
                 )?;
+
+                let mut committed_event_seq = committed_event_seq;
+                if let Some(ref u) = usage {
+                    let (_, usage_ev) = crate::db::phase3::insert_trace_usage_in_tx(
+                        conn,
+                        &now,
+                        &parent.trace_id,
+                        Some(&msg_id),
+                        &sender_session.agent_id,
+                        u,
+                    )?;
+                    committed_event_seq = usage_ev.event_seq;
+                    emitted.push(usage_ev);
+                }
 
                 let msg = load_message(conn, &msg_id)?;
                 let st = load_message_state(conn, &msg_id)?;

@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import type { ApoControlClient } from '../api';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { isAbortError, type ApoControlClient } from '../api';
 import type { AuditEvent, AuditVerifyReport, TraceDetail } from '../types';
 import {
   formatTime,
@@ -25,9 +25,14 @@ export function AuditTraceView({
   selectedTraceId,
   onSelectTraceId,
 }: AuditTraceViewProps) {
-  const [eventTypeFilter, setEventTypeFilter] = useState('');
-  const [actorFilter, setActorFilter] = useState('');
-  const [traceFilter, setTraceFilter] = useState('');
+  const [draftEventType, setDraftEventType] = useState('');
+  const [draftActor, setDraftActor] = useState('');
+  const [draftTrace, setDraftTrace] = useState('');
+  const [appliedFilters, setAppliedFilters] = useState({
+    event_type: '',
+    actor: '',
+    trace_id: '',
+  });
   const [events, setEvents] = useState<AuditEvent[]>([]);
   const [expandedSeq, setExpandedSeq] = useState<number | null>(null);
   const [loadingAudit, setLoadingAudit] = useState(true);
@@ -42,61 +47,111 @@ export function AuditTraceView({
   const [traceError, setTraceError] = useState<string | null>(null);
   const [auditError, setAuditError] = useState<string | null>(null);
 
+  const auditReqIdRef = useRef(0);
+  const auditAbortRef = useRef<AbortController | null>(null);
+  const traceReqIdRef = useRef(0);
+  const traceAbortRef = useRef<AbortController | null>(null);
+
   const loadAudit = useCallback(async () => {
+    auditAbortRef.current?.abort();
+    const controller = new AbortController();
+    auditAbortRef.current = controller;
+    const reqId = ++auditReqIdRef.current;
+
     try {
       setAuditError(null);
-      const list = await client.listAuditEvents({
-        event_type: eventTypeFilter,
-        actor: actorFilter,
-        trace_id: traceFilter,
-        limit: 120,
-      });
+      const list = await client.listAuditEvents(
+        {
+          event_type: appliedFilters.event_type,
+          actor: appliedFilters.actor,
+          trace_id: appliedFilters.trace_id,
+          limit: 120,
+        },
+        controller.signal,
+      );
+      if (reqId !== auditReqIdRef.current || controller.signal.aborted) {
+        return;
+      }
       setEvents(list);
     } catch (err) {
+      if (reqId !== auditReqIdRef.current || isAbortError(err)) {
+        return;
+      }
       setAuditError(err instanceof Error ? err.message : 'Failed to load audit events');
     } finally {
-      setLoadingAudit(false);
+      if (reqId === auditReqIdRef.current) {
+        setLoadingAudit(false);
+      }
     }
-  }, [client, eventTypeFilter, actorFilter, traceFilter]);
+  }, [client, appliedFilters]);
 
   useEffect(() => {
     void loadAudit();
+    return () => {
+      auditAbortRef.current?.abort();
+    };
   }, [loadAudit, refreshNonce]);
 
   const loadTrace = useCallback(
     async (id: string) => {
+      traceAbortRef.current?.abort();
       const trimmed = id.trim();
       if (!trimmed) {
         setTraceDetail(null);
         setTraceError(null);
+        setLoadingTrace(false);
         return;
       }
+      const controller = new AbortController();
+      traceAbortRef.current = controller;
+      const reqId = ++traceReqIdRef.current;
+
       setLoadingTrace(true);
       setTraceError(null);
       try {
-        const detail = await client.getTrace(trimmed);
+        const detail = await client.getTrace(trimmed, controller.signal);
+        if (reqId !== traceReqIdRef.current || controller.signal.aborted) {
+          return;
+        }
         setTraceDetail(detail);
       } catch (err) {
+        if (reqId !== traceReqIdRef.current || isAbortError(err)) {
+          return;
+        }
         setTraceDetail(null);
         setTraceError(err instanceof Error ? err.message : 'Trace lookup failed');
       } finally {
-        setLoadingTrace(false);
+        if (reqId === traceReqIdRef.current) {
+          setLoadingTrace(false);
+        }
       }
     },
     [client],
   );
 
   useEffect(() => {
+    setTraceInput(selectedTraceId);
     if (selectedTraceId) {
-      setTraceInput(selectedTraceId);
       void loadTrace(selectedTraceId);
+    } else {
+      traceAbortRef.current?.abort();
+      setTraceDetail(null);
+      setTraceError(null);
+      setLoadingTrace(false);
     }
+    return () => {
+      traceAbortRef.current?.abort();
+    };
   }, [selectedTraceId, loadTrace]);
 
   const handleTraceSubmit = (e: FormEvent) => {
     e.preventDefault();
-    onSelectTraceId(traceInput.trim());
-    void loadTrace(traceInput);
+    const nextId = traceInput.trim();
+    if (nextId === selectedTraceId) {
+      void loadTrace(nextId);
+    } else {
+      onSelectTraceId(nextId);
+    }
   };
 
   const handleVerify = async () => {
@@ -388,7 +443,11 @@ export function AuditTraceView({
           className="filter-bar"
           onSubmit={(e) => {
             e.preventDefault();
-            void loadAudit();
+            setAppliedFilters({
+              event_type: draftEventType,
+              actor: draftActor,
+              trace_id: draftTrace,
+            });
           }}
         >
           <div className="field">
@@ -397,8 +456,8 @@ export function AuditTraceView({
               id="audit-event-type"
               type="text"
               className="input mono-input"
-              value={eventTypeFilter}
-              onChange={(e) => setEventTypeFilter(e.target.value)}
+              value={draftEventType}
+              onChange={(e) => setDraftEventType(e.target.value)}
               placeholder="e.g. message.sent"
             />
           </div>
@@ -408,8 +467,8 @@ export function AuditTraceView({
               id="audit-actor"
               type="text"
               className="input mono-input"
-              value={actorFilter}
-              onChange={(e) => setActorFilter(e.target.value)}
+              value={draftActor}
+              onChange={(e) => setDraftActor(e.target.value)}
               placeholder="e.g. human_operator"
             />
           </div>
@@ -419,8 +478,8 @@ export function AuditTraceView({
               id="audit-trace"
               type="text"
               className="input mono-input"
-              value={traceFilter}
-              onChange={(e) => setTraceFilter(e.target.value)}
+              value={draftTrace}
+              onChange={(e) => setDraftTrace(e.target.value)}
               placeholder="trc_..."
             />
           </div>
@@ -465,8 +524,11 @@ export function AuditTraceView({
                           type="button"
                           className="btn-link"
                           onClick={() => {
-                            onSelectTraceId(ev.trace_id);
-                            void loadTrace(ev.trace_id);
+                            if (ev.trace_id === selectedTraceId) {
+                              void loadTrace(ev.trace_id);
+                            } else {
+                              onSelectTraceId(ev.trace_id);
+                            }
                           }}
                         >
                           {ev.trace_id}

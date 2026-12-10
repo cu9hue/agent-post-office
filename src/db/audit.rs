@@ -1,14 +1,137 @@
-use crate::crypto::{length_prefixed_sha256, set_file_mode_0600, AuditCheckpoint, KeyPair};
+use crate::crypto::{
+    length_prefixed_sha256, set_open_file_mode_0600, AuditCheckpoint, KeyPair,
+};
 use crate::db::models::{AuditEvent, AuditVerifyReport};
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
-use std::fs::OpenOptions;
-use std::io::Write;
-use std::path::Path;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 pub const GENESIS_PREV_HASH: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
+
+static CHECKPOINT_IO_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn checkpoint_io_lock() -> &'static Mutex<()> {
+    CHECKPOINT_IO_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckpointSource {
+    pub label: Option<String>,
+    pub path: PathBuf,
+    pub require_non_empty: bool,
+}
+
+fn reject_if_symlink(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(anyhow!(
+                    "refusing to write checkpoint through symlink at {}",
+                    path.display()
+                ));
+            }
+            if !meta.file_type().is_file() {
+                return Err(anyhow!(
+                    "checkpoint path {} is not a regular file",
+                    path.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("inspect metadata for {}", path.display())),
+    }
+}
+
+fn open_checkpoint_append_file(path: &Path) -> Result<File> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create parent dir for {}", path.display()))?;
+    }
+    reject_if_symlink(path)?;
+
+    let mut opts = OpenOptions::new();
+    opts.read(true).create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+
+    let file = opts
+        .open(path)
+        .with_context(|| format!("open checkpoint sink {}", path.display()))?;
+    set_open_file_mode_0600(&file)
+        .with_context(|| format!("fchmod(0600) checkpoint sink {}", path.display()))?;
+    Ok(file)
+}
+
+/// Read the last non-empty line and trailing-newline state from an open checkpoint JSONL file
+/// in O(1) by reading only the tail chunk (falling back to full read only if a line exceeds 64 KiB).
+fn read_tail_last_line(file: &mut File) -> Result<(Option<String>, bool, u64)> {
+    const TAIL_BYTES: u64 = 64 * 1024;
+    let file_len = file.seek(SeekFrom::End(0))?;
+    if file_len == 0 {
+        return Ok((None, true, 0));
+    }
+
+    let start = file_len.saturating_sub(TAIL_BYTES);
+    file.seek(SeekFrom::Start(start))?;
+    let mut buf = Vec::with_capacity((file_len - start) as usize);
+    file.read_to_end(&mut buf)?;
+
+    let ends_with_newline = buf.last().copied() == Some(b'\n');
+
+    // If we started mid-file, ensure we have a full line (at least one '\n' before the last non-empty line).
+    let raw = if start > 0 && !buf.contains(&b'\n') {
+        file.seek(SeekFrom::Start(0))?;
+        let mut full = Vec::with_capacity(file_len as usize);
+        file.read_to_end(&mut full)?;
+        String::from_utf8_lossy(&full).into_owned()
+    } else {
+        let slice = if start > 0 {
+            match buf.iter().position(|&b| b == b'\n') {
+                Some(idx) => &buf[idx + 1..],
+                None => &buf[..],
+            }
+        } else {
+            &buf[..]
+        };
+        String::from_utf8_lossy(slice).into_owned()
+    };
+
+    let last_line = raw
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(String::from);
+
+    Ok((last_line, ends_with_newline, file_len))
+}
+
+fn append_checkpoint_line_locked(
+    file: &mut File,
+    cp: &AuditCheckpoint,
+    file_len: u64,
+    ends_with_newline: bool,
+) -> Result<()> {
+    let mut payload = String::new();
+    if file_len > 0 && !ends_with_newline {
+        payload.push('\n');
+    }
+    payload.push_str(&serde_json::to_string(cp)?);
+    payload.push('\n');
+    file.write_all(payload.as_bytes())?;
+    file.sync_all()?;
+    Ok(())
+}
 
 /// Compute canonical length-prefixed SHA-256 over
 /// `(prev_hash, seq, ts, trace_id, event_type, actor, details_json)`.
@@ -84,48 +207,59 @@ pub fn append_audit_in_tx(
     })
 }
 
-/// Atomically mirror an Ed25519-signed `AuditCheckpoint` into an append-only off-box JSONL file.
-/// Deduplicates by `seq` so repeated calls never duplicate lines, and writes via sibling temp file
-/// + `sync_all` + atomic `rename` with `0600` permissions so sync daemons/verifiers never read partial lines.
+/// Append an Ed25519-signed `AuditCheckpoint` into an off-box JSONL mirror file under a
+/// dedicated serialization mutex (O(1) append, symlink-safe, `fchmod(0600)` before write).
 pub fn mirror_checkpoint_to_file(cp: &AuditCheckpoint, mirror_path: &Path) -> Result<bool> {
-    let existing = if mirror_path.exists() {
-        std::fs::read_to_string(mirror_path)
-            .with_context(|| format!("read audit mirror file {}", mirror_path.display()))?
-    } else {
-        String::new()
-    };
+    let _guard = checkpoint_io_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    mirror_checkpoint_to_file_locked(cp, mirror_path)
+}
 
-    // Deduplicate if this exact seq is already present in the mirror file.
-    for line in existing.lines().rev() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Ok(prev_cp) = serde_json::from_str::<AuditCheckpoint>(trimmed) {
-            if prev_cp.seq == cp.seq && prev_cp.event_hash == cp.event_hash {
+fn mirror_checkpoint_to_file_locked(cp: &AuditCheckpoint, mirror_path: &Path) -> Result<bool> {
+    let mut file = open_checkpoint_append_file(mirror_path)?;
+    let (last_line, ends_with_newline, file_len) = read_tail_last_line(&mut file)?;
+
+    if let Some(line) = last_line {
+        if let Ok(prev_cp) = serde_json::from_str::<AuditCheckpoint>(&line) {
+            if prev_cp.seq > cp.seq {
+                return Err(anyhow!(
+                    "mirror checkpoint seq regression at {}: file has seq {}, attempted seq {}",
+                    mirror_path.display(),
+                    prev_cp.seq,
+                    cp.seq
+                ));
+            }
+            if prev_cp.seq == cp.seq
+                && prev_cp.event_hash == cp.event_hash
+                && prev_cp.ts == cp.ts
+                && prev_cp.signature_hex == cp.signature_hex
+            {
                 return Ok(false);
             }
-            if prev_cp.seq < cp.seq {
-                break;
-            }
         }
     }
 
-    let mut combined = existing;
-    if !combined.is_empty() && !combined.ends_with('\n') {
-        combined.push('\n');
-    }
-    combined.push_str(&serde_json::to_string(cp)?);
-    combined.push('\n');
-
-    crate::crypto::write_secret_file_0600(mirror_path, combined.as_bytes())
-        .with_context(|| format!("atomically mirror checkpoint to {}", mirror_path.display()))?;
+    append_checkpoint_line_locked(&mut file, cp, file_len, ends_with_newline)?;
     Ok(true)
 }
 
 /// Append an Ed25519-signed checkpoint of the latest audit row to the drop-copy JSONL sink.
-/// Skips writing a duplicate checkpoint when the last checkpoint already covers `latest_seq`.
+/// Serialized under a dedicated lock; rejects symlinks, applies `fchmod(0600)` before write,
+/// errors on local checkpoint seq regression (`prev_cp.seq > seq`), and only reuses an existing
+/// checkpoint when `(seq, event_hash, ts)` AND pinned signature verification all match.
 pub fn write_signed_checkpoint(
+    conn: &Connection,
+    key: &KeyPair,
+    checkpoint_path: &Path,
+) -> Result<Option<AuditCheckpoint>> {
+    let _guard = checkpoint_io_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    write_signed_checkpoint_locked(conn, key, checkpoint_path)
+}
+
+fn write_signed_checkpoint_locked(
     conn: &Connection,
     key: &KeyPair,
     checkpoint_path: &Path,
@@ -142,66 +276,66 @@ pub fn write_signed_checkpoint(
         return Ok(None);
     };
 
-    // Deduplicate: skip if the last checkpoint already recorded this exact seq
-    if checkpoint_path.exists() {
-        if let Ok(existing) = std::fs::read_to_string(checkpoint_path) {
-            if let Some(last_line) = existing.lines().rev().find(|l| !l.trim().is_empty()) {
-                if let Ok(prev_cp) = serde_json::from_str::<AuditCheckpoint>(last_line.trim()) {
-                    if prev_cp.seq == seq {
-                        return Ok(Some(prev_cp));
-                    }
-                }
+    let mut file = open_checkpoint_append_file(checkpoint_path)?;
+    let (last_line, ends_with_newline, file_len) = read_tail_last_line(&mut file)?;
+
+    if let Some(line) = last_line {
+        if let Ok(prev_cp) = serde_json::from_str::<AuditCheckpoint>(&line) {
+            if prev_cp.seq > seq {
+                return Err(anyhow!(
+                    "local checkpoint seq {} exceeds latest audit_events seq {} (possible DB truncation)",
+                    prev_cp.seq,
+                    seq
+                ));
+            }
+            if prev_cp.seq == seq
+                && prev_cp.event_hash == event_hash
+                && prev_cp.ts == ts
+                && prev_cp.verify_pinned(&key.public_hex()).unwrap_or(false)
+            {
+                return Ok(Some(prev_cp));
             }
         }
     }
 
     let cp = AuditCheckpoint::sign(key, seq, event_hash, ts);
-    if let Some(parent) = checkpoint_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts
-        .open(checkpoint_path)
-        .with_context(|| format!("open checkpoint sink {}", checkpoint_path.display()))?;
-    writeln!(file, "{}", serde_json::to_string(&cp)?)?;
-    file.sync_all()?;
-    let _ = set_file_mode_0600(checkpoint_path);
+    append_checkpoint_line_locked(&mut file, &cp, file_len, ends_with_newline)?;
     Ok(Some(cp))
 }
 
-/// Write signed checkpoint to local sink and, when configured, atomically mirror to `mirror_path`.
+/// Write signed checkpoint to local sink and, when configured, mirror to `mirror_path` under one lock.
 pub fn write_signed_checkpoint_with_mirror(
     conn: &Connection,
     key: &KeyPair,
     checkpoint_path: &Path,
     mirror_path: Option<&Path>,
 ) -> Result<Option<AuditCheckpoint>> {
-    let maybe_cp = write_signed_checkpoint(conn, key, checkpoint_path)?;
+    let _guard = checkpoint_io_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let maybe_cp = write_signed_checkpoint_locked(conn, key, checkpoint_path)?;
     if let (Some(ref cp), Some(mp)) = (&maybe_cp, mirror_path) {
-        mirror_checkpoint_to_file(cp, mp)?;
+        mirror_checkpoint_to_file_locked(cp, mp)?;
     }
     Ok(maybe_cp)
 }
 
 /// Verify the entire `audit_events` hash chain and optional Ed25519-signed drop-copy checkpoints.
-/// When `checkpoint_path` is provided:
-/// - `trusted_public_hex` MUST be pinned from the hub's trusted `ed25519.key.json` (never trusting
-///   an attacker-supplied `public_hex` embedded in the JSONL file).
-/// - If `total_events > 0`, a missing or empty/truncated checkpoint file fails verification.
-/// - Every checkpoint's `(seq, event_hash, ts)` is verified against the corresponding DB row.
 pub fn verify_audit_chain(
     conn: &Connection,
     checkpoint_path: Option<&Path>,
     trusted_public_hex: Option<&str>,
 ) -> Result<AuditVerifyReport> {
-    verify_audit_chain_inner(conn, checkpoint_path, trusted_public_hex, None)
+    let sources: Vec<CheckpointSource> = checkpoint_path
+        .map(|p| {
+            vec![CheckpointSource {
+                label: None,
+                path: p.to_path_buf(),
+                require_non_empty: false,
+            }]
+        })
+        .unwrap_or_default();
+    verify_audit_chain_inner(conn, &sources, trusted_public_hex, None)
 }
 
 /// Verify the `audit_events` hash chain and drop-copy checkpoints against a multi-key `(kid, public_hex)`
@@ -211,27 +345,53 @@ pub fn verify_audit_chain_keyring(
     checkpoint_path: Option<&Path>,
     trusted_keys: &[(String, String)],
 ) -> Result<AuditVerifyReport> {
-    verify_audit_chain_inner(conn, checkpoint_path, None, Some(trusted_keys))
+    let sources: Vec<CheckpointSource> = checkpoint_path
+        .map(|p| {
+            vec![CheckpointSource {
+                label: None,
+                path: p.to_path_buf(),
+                require_non_empty: false,
+            }]
+        })
+        .unwrap_or_default();
+    verify_audit_chain_inner(conn, &sources, None, Some(trusted_keys))
+}
+
+/// Verify the `audit_events` hash chain ONCE and validate one or more checkpoint sources against
+/// that single consistent snapshot. Sources marked `require_non_empty = true` fail if missing,
+/// empty, or if zero checkpoints verify (catching wiped-DB + empty/missing mirror attacks).
+pub fn verify_audit_chain_keyring_sources(
+    conn: &Connection,
+    sources: &[CheckpointSource],
+    trusted_keys: &[(String, String)],
+) -> Result<AuditVerifyReport> {
+    verify_audit_chain_inner(conn, sources, None, Some(trusted_keys))
+}
+
+fn push_labeled_error(errors: &mut Vec<String>, label: Option<&str>, msg: String) {
+    match label {
+        Some(prefix) if !prefix.is_empty() => errors.push(format!("{}: {}", prefix, msg)),
+        _ => errors.push(msg),
+    }
 }
 
 fn verify_audit_chain_inner(
     conn: &Connection,
-    checkpoint_path: Option<&Path>,
+    sources: &[CheckpointSource],
     trusted_public_hex: Option<&str>,
     trusted_keyring: Option<&[(String, String)]>,
 ) -> Result<AuditVerifyReport> {
-    // Item 4: Snapshot checkpoint file into memory BEFORE querying `audit_events` so a concurrent
-    // background checkpoint writer can never cause a false-positive `missing audit seq`.
-    let checkpoint_snapshot: Option<Option<String>> = match checkpoint_path {
-        Some(path) => {
-            if path.exists() {
-                Some(Some(std::fs::read_to_string(path)?))
-            } else {
-                Some(None)
-            }
+    // Snapshot ALL checkpoint files into memory BEFORE querying `audit_events` ONCE so concurrent
+    // background checkpoint writers cannot cause false-positive `missing audit seq` errors and
+    // multiple sinks (`source=all`) are verified against the exact same DB snapshot.
+    let mut snapshots: Vec<(&CheckpointSource, Option<String>)> = Vec::with_capacity(sources.len());
+    for src in sources {
+        if src.path.exists() {
+            snapshots.push((src, Some(std::fs::read_to_string(&src.path)?)));
+        } else {
+            snapshots.push((src, None));
         }
-        None => None,
-    };
+    }
 
     let mut stmt = conn.prepare(
         "SELECT seq, ts, trace_id, event_type, actor, details_json, prev_hash, event_hash
@@ -302,19 +462,26 @@ fn verify_audit_chain_inner(
     }
 
     let mut checkpoints_verified = 0usize;
-    if let (Some(path), Some(maybe_content)) = (checkpoint_path, checkpoint_snapshot) {
+    for (src, maybe_content) in snapshots {
+        let label = src.label.as_deref();
         match maybe_content {
             None => {
-                if count > 0 {
-                    errors.push(format!(
-                        "checkpoint sink missing at {} while audit log has {} events",
-                        path.display(),
-                        count
-                    ));
+                if src.require_non_empty || count > 0 {
+                    push_labeled_error(
+                        &mut errors,
+                        label,
+                        format!(
+                            "checkpoint sink missing at {} (audit log has {} events)",
+                            src.path.display(),
+                            count
+                        ),
+                    );
                 }
             }
             Some(content) => {
                 let mut non_empty_lines = 0usize;
+                let mut source_verified = 0usize;
+                let errors_before = errors.len();
                 for (idx, line) in content.lines().enumerate() {
                     let line = line.trim();
                     if line.is_empty() {
@@ -324,73 +491,114 @@ fn verify_audit_chain_inner(
                     match serde_json::from_str::<AuditCheckpoint>(line) {
                         Ok(cp) => {
                             let sig_ok = match (trusted_keyring, trusted_public_hex) {
-                                (Some(ring), _) if !ring.is_empty() => cp.verify_pinned_keyring(ring),
+                                (Some(ring), _) if !ring.is_empty() => {
+                                    cp.verify_pinned_keyring(ring)
+                                }
                                 (_, Some(pinned)) => cp.verify_pinned(pinned),
-                                _ => Err(anyhow::anyhow!(
+                                _ => Err(anyhow!(
                                     "no trusted hub public key pinned for checkpoint verification"
                                 )),
                             };
                             match sig_ok {
                                 Ok(true) => {}
                                 Ok(false) => {
-                                    errors.push(format!(
-                                        "checkpoint line {} (seq {}) failed pinned Ed25519 signature verification",
-                                        idx + 1,
-                                        cp.seq
-                                    ));
+                                    push_labeled_error(
+                                        &mut errors,
+                                        label,
+                                        format!(
+                                            "checkpoint line {} (seq {}) failed pinned Ed25519 signature verification",
+                                            idx + 1,
+                                            cp.seq
+                                        ),
+                                    );
                                     continue;
                                 }
                                 Err(e) => {
-                                    errors.push(format!(
-                                        "checkpoint line {} verification error: {}",
-                                        idx + 1,
-                                        e
-                                    ));
+                                    push_labeled_error(
+                                        &mut errors,
+                                        label,
+                                        format!("checkpoint line {} verification error: {}", idx + 1, e),
+                                    );
                                     continue;
                                 }
                             }
                             match seq_to_row.get(&cp.seq) {
-                                Some((db_hash, db_ts)) if db_hash == &cp.event_hash && db_ts == &cp.ts => {
+                                Some((db_hash, db_ts))
+                                    if db_hash == &cp.event_hash && db_ts == &cp.ts =>
+                                {
                                     checkpoints_verified += 1;
+                                    source_verified += 1;
                                 }
                                 Some((db_hash, _)) if db_hash != &cp.event_hash => {
-                                    errors.push(format!(
-                                        "checkpoint line {} hash mismatch at seq {}: checkpoint {}, db {}",
-                                        idx + 1,
-                                        cp.seq,
-                                        cp.event_hash,
-                                        db_hash
-                                    ));
+                                    push_labeled_error(
+                                        &mut errors,
+                                        label,
+                                        format!(
+                                            "checkpoint line {} hash mismatch at seq {}: checkpoint {}, db {}",
+                                            idx + 1,
+                                            cp.seq,
+                                            cp.event_hash,
+                                            db_hash
+                                        ),
+                                    );
                                 }
                                 Some((_, db_ts)) => {
-                                    errors.push(format!(
-                                        "checkpoint line {} timestamp mismatch at seq {}: checkpoint {}, db {}",
-                                        idx + 1,
-                                        cp.seq,
-                                        cp.ts,
-                                        db_ts
-                                    ));
+                                    push_labeled_error(
+                                        &mut errors,
+                                        label,
+                                        format!(
+                                            "checkpoint line {} timestamp mismatch at seq {}: checkpoint {}, db {}",
+                                            idx + 1,
+                                            cp.seq,
+                                            cp.ts,
+                                            db_ts
+                                        ),
+                                    );
                                 }
                                 None => {
-                                    errors.push(format!(
-                                        "checkpoint line {} references missing audit seq {}",
-                                        idx + 1,
-                                        cp.seq
-                                    ));
+                                    push_labeled_error(
+                                        &mut errors,
+                                        label,
+                                        format!(
+                                            "checkpoint line {} references missing audit seq {}",
+                                            idx + 1,
+                                            cp.seq
+                                        ),
+                                    );
                                 }
                             }
                         }
                         Err(e) => {
-                            errors.push(format!("checkpoint line {} invalid JSON: {}", idx + 1, e));
+                            push_labeled_error(
+                                &mut errors,
+                                label,
+                                format!("checkpoint line {} invalid JSON: {}", idx + 1, e),
+                            );
                         }
                     }
                 }
-                if count > 0 && non_empty_lines == 0 {
-                    errors.push(format!(
-                        "checkpoint sink {} is empty/truncated while audit log has {} events",
-                        path.display(),
-                        count
-                    ));
+                if non_empty_lines == 0 && (src.require_non_empty || count > 0) {
+                    push_labeled_error(
+                        &mut errors,
+                        label,
+                        format!(
+                            "checkpoint sink {} is empty/truncated (audit log has {} events)",
+                            src.path.display(),
+                            count
+                        ),
+                    );
+                } else if src.require_non_empty
+                    && source_verified == 0
+                    && errors.len() == errors_before
+                {
+                    push_labeled_error(
+                        &mut errors,
+                        label,
+                        format!(
+                            "checkpoint sink {} verified 0 checkpoints",
+                            src.path.display()
+                        ),
+                    );
                 }
             }
         }

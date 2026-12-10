@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import type { ApoControlClient } from '../api';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { isAbortError, type ApoControlClient } from '../api';
 import type {
   ControlContactInfo,
   ControlPeerInfo,
@@ -27,18 +27,29 @@ export function OpsView({ client, refreshNonce, onHaltsUpdated }: OpsViewProps) 
   const [haltScope, setHaltScope] = useState('global');
   const [haltReason, setHaltReason] = useState('operator maintenance');
   const [busyHalt, setBusyHalt] = useState(false);
+  const busyHaltRef = useRef(false);
+  const loadReqIdRef = useRef(0);
+  const loadAbortRef = useRef<AbortController | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   const loadAll = useCallback(async () => {
+    loadAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
+    const reqId = ++loadReqIdRef.current;
+
     try {
       setError(null);
       const [peerData, contactData, outboxData, haltsData] = await Promise.all([
-        client.listPeers(),
-        client.listContacts(),
-        client.listOutbox(outboxStatus),
-        client.listHalts(),
+        client.listPeers(controller.signal),
+        client.listContacts(controller.signal),
+        client.listOutbox(outboxStatus, controller.signal),
+        client.listHalts(controller.signal),
       ]);
+      if (reqId !== loadReqIdRef.current || controller.signal.aborted) {
+        return;
+      }
       setPeers(peerData.peers);
       setHosts(peerData.hosts);
       setContacts(contactData.contacts);
@@ -46,15 +57,42 @@ export function OpsView({ client, refreshNonce, onHaltsUpdated }: OpsViewProps) 
       setOutbox(outboxData);
       setHalts(haltsData);
     } catch (err) {
+      if (reqId !== loadReqIdRef.current || isAbortError(err)) {
+        return;
+      }
       setError(err instanceof Error ? err.message : 'Failed to load operations data');
     } finally {
-      setLoading(false);
+      if (reqId === loadReqIdRef.current) {
+        setLoading(false);
+      }
     }
   }, [client, outboxStatus]);
 
   useEffect(() => {
     void loadAll();
+    return () => {
+      loadAbortRef.current?.abort();
+    };
   }, [loadAll, refreshNonce]);
+
+  const executeHalt = async (scope: string, reason: string, failureLabel: string) => {
+    if (busyHaltRef.current) {
+      return;
+    }
+    busyHaltRef.current = true;
+    setBusyHalt(true);
+    setError(null);
+    try {
+      await client.halt(scope, reason);
+      await loadAll();
+      onHaltsUpdated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : failureLabel);
+    } finally {
+      busyHaltRef.current = false;
+      setBusyHalt(false);
+    }
+  };
 
   const handleSetHalt = async (e: FormEvent) => {
     e.preventDefault();
@@ -64,20 +102,14 @@ export function OpsView({ client, refreshNonce, onHaltsUpdated }: OpsViewProps) 
       setError('Specify a halt scope (global, contact:<id>, or agent:<id>).');
       return;
     }
-    setBusyHalt(true);
-    setError(null);
-    try {
-      await client.halt(scope, reason);
-      await loadAll();
-      onHaltsUpdated();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to persist halt');
-    } finally {
-      setBusyHalt(false);
-    }
+    await executeHalt(scope, reason, 'Failed to persist halt');
   };
 
   const handleResume = async (scope: string) => {
+    if (busyHaltRef.current) {
+      return;
+    }
+    busyHaltRef.current = true;
     setBusyHalt(true);
     setError(null);
     try {
@@ -87,6 +119,7 @@ export function OpsView({ client, refreshNonce, onHaltsUpdated }: OpsViewProps) 
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to resume scope');
     } finally {
+      busyHaltRef.current = false;
       setBusyHalt(false);
     }
   };
@@ -138,17 +171,13 @@ export function OpsView({ client, refreshNonce, onHaltsUpdated }: OpsViewProps) 
               type="button"
               className="btn btn-danger"
               disabled={busyHalt}
-              onClick={() => {
-                setBusyHalt(true);
-                client
-                  .halt('global', 'Emergency global halt from Control Plane UI')
-                  .then(() => loadAll())
-                  .then(() => onHaltsUpdated())
-                  .catch((err) =>
-                    setError(err instanceof Error ? err.message : 'Global halt failed'),
-                  )
-                  .finally(() => setBusyHalt(false));
-              }}
+              onClick={() =>
+                void executeHalt(
+                  'global',
+                  'Emergency global halt from Control Plane UI',
+                  'Global halt failed',
+                )
+              }
             >
               Emergency Global Halt
             </button>

@@ -21,6 +21,10 @@ export interface ConnectionConfig {
   token: string;
 }
 
+export interface ClientOptions {
+  onAuthError?: (status: number, message: string) => void;
+}
+
 export class ApiError extends Error {
   readonly status: number;
 
@@ -30,17 +34,40 @@ export class ApiError extends Error {
   }
 }
 
+export function isAbortError(err: unknown): boolean {
+  return err instanceof DOMException && err.name === 'AbortError';
+}
+
 function normalizeBaseUrl(raw: string): string {
   return raw.trim().replace(/\/+$/, '');
+}
+
+function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 export class ApoControlClient {
   private readonly baseUrl: string;
   private readonly token: string;
+  private readonly onAuthError?: (status: number, message: string) => void;
 
-  constructor(cfg: ConnectionConfig) {
+  constructor(cfg: ConnectionConfig, options?: ClientOptions) {
     this.baseUrl = normalizeBaseUrl(cfg.baseUrl);
     this.token = cfg.token.trim();
+    this.onAuthError = options?.onAuthError;
   }
 
   private url(path: string): string {
@@ -72,48 +99,62 @@ export class ApoControlClient {
       } catch {
         // Ignore non-JSON error bodies
       }
+      if (resp.status === 401 || resp.status === 403) {
+        this.onAuthError?.(resp.status, detail);
+      }
       throw new ApiError(resp.status, detail);
     }
 
     return (await resp.json()) as T;
   }
 
-  getStatus(): Promise<ControlStatus> {
-    return this.requestJson<ControlStatus>('/v1/control/status');
+  getStatus(signal?: AbortSignal): Promise<ControlStatus> {
+    return this.requestJson<ControlStatus>('/v1/control/status', { signal });
   }
 
-  async getOpenApiYaml(): Promise<string> {
+  async getOpenApiYaml(signal?: AbortSignal): Promise<string> {
     const resp = await fetch(this.url('/v1/control/openapi.yaml'), {
       headers: {
         Authorization: `Bearer ${this.token}`,
       },
+      signal,
     });
     if (!resp.ok) {
-      throw new ApiError(resp.status, `Failed to fetch OpenAPI spec (${resp.status})`);
+      const detail = `Failed to fetch OpenAPI spec (${resp.status})`;
+      if (resp.status === 401 || resp.status === 403) {
+        this.onAuthError?.(resp.status, detail);
+      }
+      throw new ApiError(resp.status, detail);
     }
     return resp.text();
   }
 
-  async listThreads(limit = 50): Promise<ThreadSummary[]> {
+  async listThreads(limit = 50, signal?: AbortSignal): Promise<ThreadSummary[]> {
     const data = await this.requestJson<{ threads: ThreadSummary[] }>(
       `/v1/control/threads?limit=${encodeURIComponent(String(limit))}`,
+      { signal },
     );
     return data.threads;
   }
 
-  getThread(threadId: string): Promise<ThreadDetail> {
+  getThread(threadId: string, signal?: AbortSignal): Promise<ThreadDetail> {
     return this.requestJson<ThreadDetail>(
       `/v1/control/threads/${encodeURIComponent(threadId)}`,
+      { signal },
     );
   }
 
-  async listApprovals(status?: string): Promise<ApprovalWithMessage[]> {
+  async listApprovals(
+    status?: string,
+    signal?: AbortSignal,
+  ): Promise<ApprovalWithMessage[]> {
     const qs =
       status && status !== 'all'
         ? `?status=${encodeURIComponent(status)}`
         : '';
     const data = await this.requestJson<{ approvals: ApprovalWithMessage[] }>(
       `/v1/control/approvals${qs}`,
+      { signal },
     );
     return data.approvals;
   }
@@ -142,35 +183,39 @@ export class ApoControlClient {
     return data.approval;
   }
 
-  listPeers(): Promise<{ peers: ControlPeerInfo[]; hosts: Host[] }> {
+  listPeers(signal?: AbortSignal): Promise<{ peers: ControlPeerInfo[]; hosts: Host[] }> {
     return this.requestJson<{ peers: ControlPeerInfo[]; hosts: Host[] }>(
       '/v1/control/peers',
+      { signal },
     );
   }
 
-  listContacts(): Promise<{
+  listContacts(signal?: AbortSignal): Promise<{
     contacts: ControlContactInfo[];
     fast_lane_handlers: string[];
   }> {
     return this.requestJson<{
       contacts: ControlContactInfo[];
       fast_lane_handlers: string[];
-    }>('/v1/control/contacts');
+    }>('/v1/control/contacts', { signal });
   }
 
-  async listOutbox(status?: string): Promise<OutboxItem[]> {
+  async listOutbox(status?: string, signal?: AbortSignal): Promise<OutboxItem[]> {
     const qs =
       status && status !== 'all'
         ? `?status=${encodeURIComponent(status)}`
         : '';
     const data = await this.requestJson<{ outbox: OutboxItem[] }>(
       `/v1/control/outbox${qs}`,
+      { signal },
     );
     return data.outbox;
   }
 
-  async listHalts(): Promise<Halt[]> {
-    const data = await this.requestJson<{ halts: Halt[] }>('/v1/control/halts');
+  async listHalts(signal?: AbortSignal): Promise<Halt[]> {
+    const data = await this.requestJson<{ halts: Halt[] }>('/v1/control/halts', {
+      signal,
+    });
     return data.halts;
   }
 
@@ -191,12 +236,15 @@ export class ApoControlClient {
     );
   }
 
-  async listAuditEvents(filters: {
-    event_type?: string;
-    actor?: string;
-    trace_id?: string;
-    limit?: number;
-  }): Promise<AuditEvent[]> {
+  async listAuditEvents(
+    filters: {
+      event_type?: string;
+      actor?: string;
+      trace_id?: string;
+      limit?: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<AuditEvent[]> {
     const params = new URLSearchParams();
     if (filters.event_type?.trim()) {
       params.set('event_type', filters.event_type.trim());
@@ -213,39 +261,48 @@ export class ApoControlClient {
     const qs = params.toString() ? `?${params.toString()}` : '';
     const data = await this.requestJson<{ events: AuditEvent[] }>(
       `/v1/control/audit${qs}`,
+      { signal },
     );
     return data.events;
   }
 
-  verifyAudit(source: 'all' | 'local' | 'mirror' = 'all'): Promise<AuditVerifyReport> {
+  verifyAudit(
+    source: 'all' | 'local' | 'mirror' = 'all',
+    signal?: AbortSignal,
+  ): Promise<AuditVerifyReport> {
     return this.requestJson<AuditVerifyReport>(
       `/v1/control/audit/verify?source=${encodeURIComponent(source)}`,
+      { signal },
     );
   }
 
-  getTrace(traceOrMsgId: string): Promise<TraceDetail> {
+  getTrace(traceOrMsgId: string, signal?: AbortSignal): Promise<TraceDetail> {
     return this.requestJson<TraceDetail>(
       `/v1/control/traces/${encodeURIComponent(traceOrMsgId.trim())}`,
+      { signal },
     );
   }
 
   /**
    * Header-authenticated SSE subscriber (`Authorization: Bearer <token>`) with `Last-Event-ID`
-   * cursor tracking and exponential reconnect. Never leaks bearer tokens into query strings.
+   * cursor tracking, explicit `resync_required` handling, and cancellable exponential reconnect.
+   * Never leaks bearer tokens into query strings.
    */
   subscribeEvents(handlers: {
+    initialLastEventId?: number;
     onEvent: (eventName: string, event: StreamEvent | null, rawData: string) => void;
     onStateChange: (state: 'connecting' | 'live' | 'reconnecting' | 'error') => void;
-    onAuthError?: (status: number) => void;
+    onAuthError?: (status: number, message: string) => void;
   }): () => void {
     const controller = new AbortController();
-    let lastEventId = 0;
+    let lastEventId = Math.max(0, handlers.initialLastEventId ?? 0);
+    let hasConnectedOnce = false;
     let stopped = false;
 
     const run = async () => {
       let backoffMs = 800;
       while (!stopped) {
-        handlers.onStateChange(lastEventId > 0 ? 'reconnecting' : 'connecting');
+        handlers.onStateChange(hasConnectedOnce ? 'reconnecting' : 'connecting');
         try {
           const headers: Record<string, string> = {
             Authorization: `Bearer ${this.token}`,
@@ -261,14 +318,17 @@ export class ApoControlClient {
           });
 
           if (resp.status === 401 || resp.status === 403) {
+            const detail = `SSE authentication failed (HTTP ${resp.status})`;
             handlers.onStateChange('error');
-            handlers.onAuthError?.(resp.status);
+            this.onAuthError?.(resp.status, detail);
+            handlers.onAuthError?.(resp.status, detail);
             return;
           }
           if (!resp.ok || !resp.body) {
             throw new Error(`SSE HTTP ${resp.status}`);
           }
 
+          hasConnectedOnce = true;
           handlers.onStateChange('live');
           backoffMs = 800;
 
@@ -286,16 +346,48 @@ export class ApoControlClient {
               return;
             }
             const rawData = dataLines.join('\n');
-            if (eventId) {
+            if (eventId !== null && eventId !== '') {
               const parsedId = Number(eventId);
               if (Number.isFinite(parsedId) && parsedId > lastEventId) {
                 lastEventId = parsedId;
               }
             }
+
+            if (eventName === 'resync_required') {
+              try {
+                const payload = JSON.parse(rawData) as {
+                  min_retained_event_seq?: number;
+                  last_sent_seq?: number;
+                };
+                if (typeof payload.min_retained_event_seq === 'number') {
+                  lastEventId = Math.max(
+                    lastEventId,
+                    Math.max(0, payload.min_retained_event_seq - 1),
+                  );
+                } else if (typeof payload.last_sent_seq === 'number') {
+                  lastEventId = Math.max(
+                    lastEventId,
+                    Math.max(0, payload.last_sent_seq),
+                  );
+                }
+              } catch {
+                // Ignore malformed resync payload
+              }
+              handlers.onEvent(eventName, null, rawData);
+              eventName = 'message';
+              eventId = null;
+              dataLines = [];
+              return;
+            }
+
             let parsed: StreamEvent | null = null;
             try {
               parsed = JSON.parse(rawData) as StreamEvent;
-              if (parsed && typeof parsed.event_seq === 'number' && parsed.event_seq > lastEventId) {
+              if (
+                parsed &&
+                typeof parsed.event_seq === 'number' &&
+                parsed.event_seq > lastEventId
+              ) {
                 lastEventId = parsed.event_seq;
               }
             } catch {
@@ -307,39 +399,56 @@ export class ApoControlClient {
             dataLines = [];
           };
 
+          const processLine = (rawLine: string) => {
+            const line = rawLine.replace(/\r$/, '');
+            if (line === '') {
+              flushFrame();
+            } else if (line.startsWith(':')) {
+              // SSE keepalive comment
+            } else if (line.startsWith('event:')) {
+              eventName = line.slice(6).replace(/^ /, '');
+            } else if (line.startsWith('id:')) {
+              eventId = line.slice(3).replace(/^ /, '');
+            } else if (line.startsWith('data:')) {
+              // Per WHATWG SSE spec: strip at most one single leading U+0020 space.
+              dataLines.push(line.slice(5).replace(/^ /, ''));
+            }
+          };
+
           while (!stopped) {
             const { value, done } = await reader.read();
             if (done) {
+              buffer += decoder.decode();
+              if (buffer.length > 0) {
+                const trailingLines = buffer.split('\n');
+                buffer = '';
+                for (const trailingLine of trailingLines) {
+                  processLine(trailingLine);
+                }
+              }
+              if (dataLines.length > 0) {
+                flushFrame();
+              }
               break;
             }
             buffer += decoder.decode(value, { stream: true });
             let newlineIdx = buffer.indexOf('\n');
             while (newlineIdx !== -1) {
-              const line = buffer.slice(0, newlineIdx).replace(/\r$/, '');
+              const line = buffer.slice(0, newlineIdx);
               buffer = buffer.slice(newlineIdx + 1);
-              if (line === '') {
-                flushFrame();
-              } else if (line.startsWith(':')) {
-                // SSE keepalive comment
-              } else if (line.startsWith('event:')) {
-                eventName = line.slice(6).trim();
-              } else if (line.startsWith('id:')) {
-                eventId = line.slice(3).trim();
-              } else if (line.startsWith('data:')) {
-                dataLines.push(line.slice(5).trimStart());
-              }
+              processLine(line);
               newlineIdx = buffer.indexOf('\n');
             }
           }
         } catch (err) {
-          if (stopped || (err instanceof DOMException && err.name === 'AbortError')) {
+          if (stopped || isAbortError(err)) {
             return;
           }
           handlers.onStateChange('reconnecting');
         }
 
         if (!stopped) {
-          await new Promise((resolve) => setTimeout(resolve, backoffMs));
+          await abortableSleep(backoffMs, controller.signal);
           backoffMs = Math.min(backoffMs * 2, 10_000);
         }
       }

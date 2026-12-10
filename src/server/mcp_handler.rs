@@ -268,42 +268,6 @@ fn parse_optional_usage(args: &Value) -> Result<Option<TraceUsageInput>, ApoErro
     Ok(Some(parsed))
 }
 
-async fn maybe_record_mcp_usage(
-    state: &AppState,
-    host_id: &str,
-    agent_id: &str,
-    trace_id: &str,
-    message_id: &str,
-    was_duplicate: bool,
-    usage: Option<TraceUsageInput>,
-) {
-    if was_duplicate {
-        return;
-    }
-    if let Some(u) = usage {
-        if let Err(e) = state
-            .db
-            .record_trace_usage(
-                host_id.to_string(),
-                agent_id.to_string(),
-                None,
-                trace_id.to_string(),
-                Some(message_id.to_string()),
-                u,
-            )
-            .await
-        {
-            tracing::warn!(
-                trace_id = %trace_id,
-                message_id = %message_id,
-                agent_id = %agent_id,
-                "failed to record optional MCP usage: {}",
-                e
-            );
-        }
-    }
-}
-
 async fn handle_tool_call(
     state: Arc<AppState>,
     host: Host,
@@ -466,8 +430,6 @@ async fn handle_tool_call(
                 Ok(u) => u,
                 Err(e) => return JsonRpcResponse::from_apo_error(id, e),
             };
-            let usage_host_id = authed_host.host_id.clone();
-            let usage_agent_id = session.agent_id.clone();
 
             // Check if `to` matches an allowlisted contact in contacts.yaml
             let contacts_cfg = state.load_contacts().await;
@@ -503,7 +465,7 @@ async fn handle_tool_call(
                     };
                     match state
                         .db
-                        .send_tier0_message(
+                        .send_tier0_message_with_usage(
                             owner,
                             session,
                             authed_host,
@@ -514,20 +476,11 @@ async fn handle_tool_call(
                             client_msg_id,
                             ttl_secs,
                             state.config.limits(),
+                            usage,
                         )
                         .await
                     {
                         Ok(res) => {
-                            maybe_record_mcp_usage(
-                                &state,
-                                &usage_host_id,
-                                &usage_agent_id,
-                                &res.message.trace_id,
-                                &res.message.id,
-                                res.was_duplicate,
-                                usage,
-                            )
-                            .await;
                             if let Some(ref apr) = res.approval {
                                 dispatch_approval_webhook(&state, apr, &res.message);
                             }
@@ -579,7 +532,7 @@ async fn handle_tool_call(
                     };
                     match state
                         .db
-                        .send_outbound_federated(
+                        .send_outbound_federated_with_usage(
                             owner,
                             session,
                             authed_host,
@@ -595,20 +548,11 @@ async fn handle_tool_call(
                             client_msg_id,
                             ttl_secs,
                             state.config.limits(),
+                            usage,
                         )
                         .await
                     {
                         Ok(res) => {
-                            maybe_record_mcp_usage(
-                                &state,
-                                &usage_host_id,
-                                &usage_agent_id,
-                                &res.message.trace_id,
-                                &res.message.id,
-                                res.was_duplicate,
-                                usage,
-                            )
-                            .await;
                             if res.outbox_id.is_some() {
                                 state.wake_outbox();
                             }
@@ -644,7 +588,7 @@ async fn handle_tool_call(
 
             match state
                 .db
-                .send_internal_message(
+                .send_internal_message_with_usage(
                     owner,
                     session,
                     authed_host,
@@ -657,20 +601,11 @@ async fn handle_tool_call(
                     structured_json,
                     ttl_secs,
                     state.config.limits(),
+                    usage,
                 )
                 .await
             {
                 Ok(res) => {
-                    maybe_record_mcp_usage(
-                        &state,
-                        &usage_host_id,
-                        &usage_agent_id,
-                        &res.message.trace_id,
-                        &res.message.id,
-                        res.was_duplicate,
-                        usage,
-                    )
-                    .await;
                     let structured = json!({
                         "message_id": res.message.id,
                         "thread_id": res.message.thread_id,
@@ -854,8 +789,6 @@ async fn handle_tool_call(
                 Ok(u) => u,
                 Err(e) => return JsonRpcResponse::from_apo_error(id, e),
             };
-            let usage_host_id = authed_host.host_id.clone();
-            let usage_agent_id = session.agent_id.clone();
 
             // If replying to an inbound federated message on a tainted thread, route through
             // mandatory human `reply_release` approval (RFC-0001 §7.2).
@@ -869,7 +802,7 @@ async fn handle_tool_call(
                     {
                         match state
                             .db
-                            .queue_federated_reply_release(
+                            .queue_federated_reply_release_with_usage(
                                 owner,
                                 session,
                                 in_reply_to.to_string(),
@@ -879,20 +812,11 @@ async fn handle_tool_call(
                                 fence_token,
                                 ttl_secs,
                                 state.config.limits(),
+                                usage,
                             )
                             .await
                         {
                             Ok(res) => {
-                                maybe_record_mcp_usage(
-                                    &state,
-                                    &usage_host_id,
-                                    &usage_agent_id,
-                                    &res.message.trace_id,
-                                    &res.message.id,
-                                    res.was_duplicate,
-                                    usage,
-                                )
-                                .await;
                                 if let Some(ref apr) = res.approval {
                                     dispatch_approval_webhook(&state, apr, &res.message);
                                 }
@@ -926,7 +850,7 @@ async fn handle_tool_call(
 
             match state
                 .db
-                .reply_message(
+                .reply_message_with_usage(
                     owner,
                     session,
                     authed_host,
@@ -936,20 +860,11 @@ async fn handle_tool_call(
                     fence_token,
                     ttl_secs,
                     state.config.limits(),
+                    usage,
                 )
                 .await
             {
                 Ok(res) => {
-                    maybe_record_mcp_usage(
-                        &state,
-                        &usage_host_id,
-                        &usage_agent_id,
-                        &res.message.trace_id,
-                        &res.message.id,
-                        res.was_duplicate,
-                        usage,
-                    )
-                    .await;
                     let structured = json!({
                         "message_id": res.message.id,
                         "in_reply_to": res.message.in_reply_to,

@@ -4,6 +4,7 @@ import type { ControlStatus } from '../types';
 
 interface ConnectGateProps {
   initialBaseUrl: string;
+  initialError?: string | null;
   onConnected: (
     cfg: ConnectionConfig,
     status: ControlStatus,
@@ -11,13 +12,17 @@ interface ConnectGateProps {
   ) => void;
 }
 
-export function ConnectGate({ initialBaseUrl, onConnected }: ConnectGateProps) {
+export function ConnectGate({
+  initialBaseUrl,
+  initialError = null,
+  onConnected,
+}: ConnectGateProps) {
   const [baseUrl, setBaseUrl] = useState(initialBaseUrl);
   const [token, setToken] = useState('');
-  const [persistSession, setPersistSession] = useState(true);
+  const [persistSession, setPersistSession] = useState(false);
   const [showToken, setShowToken] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(initialError);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();

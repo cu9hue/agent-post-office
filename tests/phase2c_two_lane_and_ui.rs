@@ -619,6 +619,7 @@ print(json.dumps({{"restarted": args["service"], "run_count": n + 1}}))
         notifications: NotificationsConfig {
             backend: "webhook".into(),
             webhook_url: format!("http://{}/hook", wh_addr),
+            allow_private_webhook_ips: false,
         },
         discovery: Default::default(),
         audit: Default::default(),

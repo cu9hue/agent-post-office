@@ -196,6 +196,7 @@ async fn claude_and_antigravity_hook_contracts_live() {
         notifications: NotificationsConfig {
             backend: "none".into(),
             webhook_url: String::new(),
+            allow_private_webhook_ips: false,
         },
         headless_workers: Vec::new(),
     };

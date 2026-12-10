@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { ApoControlClient, type ConnectionConfig } from './api';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ApoControlClient, isAbortError, type ConnectionConfig } from './api';
 import { ApprovalsView } from './components/ApprovalsView';
 import { AuditTraceView } from './components/AuditTraceView';
 import { ConnectGate } from './components/ConnectGate';
@@ -10,6 +10,7 @@ import type { ControlStatus } from './types';
 type TabKey = 'threads' | 'approvals' | 'ops' | 'audit';
 
 const SESSION_STORAGE_KEY = 'apo.control.connection.v1';
+const SSE_REFRESH_DEBOUNCE_MS = 200;
 
 function loadSavedConnection(): ConnectionConfig | null {
   try {
@@ -30,6 +31,14 @@ function loadSavedConnection(): ConnectionConfig | null {
   return null;
 }
 
+function clearSavedConnection() {
+  try {
+    sessionStorage.removeItem(SESSION_STORAGE_KEY);
+  } catch {
+    // Ignore storage failures
+  }
+}
+
 export function App() {
   const [connection, setConnection] = useState<ConnectionConfig | null>(() =>
     loadSavedConnection(),
@@ -45,64 +54,165 @@ export function App() {
   const [selectedTraceId, setSelectedTraceId] = useState<string>('');
   const [openApiModal, setOpenApiModal] = useState<string | null>(null);
   const [bannerError, setBannerError] = useState<string | null>(null);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const initialSeqRef = useRef<number | null>(null);
+  const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const statusReqIdRef = useRef(0);
 
-  const client = useMemo(
-    () => (connection ? new ApoControlClient(connection) : null),
-    [connection],
-  );
-
-  const handleDisconnect = useCallback(() => {
-    try {
-      sessionStorage.removeItem(SESSION_STORAGE_KEY);
-    } catch {
-      // Ignore storage failures
+  const resetShellState = useCallback((nextAuthError: string | null) => {
+    clearSavedConnection();
+    if (refreshTimerRef.current !== null) {
+      clearTimeout(refreshTimerRef.current);
+      refreshTimerRef.current = null;
     }
+    initialSeqRef.current = null;
     setConnection(null);
     setStatus(null);
     setOpenApiModal(null);
     setBannerError(null);
     setLatestSeq(0);
     setPendingApprovals(0);
+    setSelectedTraceId('');
+    setSseState('connecting');
+    setAuthError(nextAuthError);
   }, []);
 
-  const refreshStatusAndCounts = useCallback(async () => {
-    if (!client) {
-      return;
-    }
-    try {
-      const [st, pending] = await Promise.all([
-        client.getStatus(),
-        client.listApprovals('pending'),
-      ]);
-      setStatus(st);
-      setPendingApprovals(pending.length);
-      setBannerError(null);
-    } catch (err) {
-      setBannerError(
-        err instanceof Error ? err.message : 'Lost connection to APO Hub',
-      );
-    }
-  }, [client]);
+  const handleDisconnect = useCallback(() => {
+    resetShellState(null);
+  }, [resetShellState]);
+
+  const handleAuthError = useCallback(
+    (statusCode: number, detail: string) => {
+      const msg =
+        statusCode === 403
+          ? `Access denied (403): ${detail}. Use the Human Control Plane token, not a host token.`
+          : `Authentication failed (${statusCode}): ${detail}. Please reconnect.`;
+      resetShellState(msg);
+    },
+    [resetShellState],
+  );
+
+  const client = useMemo(
+    () =>
+      connection
+        ? new ApoControlClient(connection, { onAuthError: handleAuthError })
+        : null,
+    [connection, handleAuthError],
+  );
+
+  const refreshStatusAndCounts = useCallback(
+    async (signal?: AbortSignal) => {
+      if (!client) {
+        return;
+      }
+      const reqId = ++statusReqIdRef.current;
+      try {
+        const [st, pending] = await Promise.all([
+          client.getStatus(signal),
+          client.listApprovals('pending', signal),
+        ]);
+        if (reqId !== statusReqIdRef.current || signal?.aborted) {
+          return;
+        }
+        setStatus(st);
+        setPendingApprovals(pending.length);
+        if (typeof st.current_event_seq === 'number') {
+          setLatestSeq((prev) => Math.max(prev, st.current_event_seq ?? 0));
+        }
+        setBannerError(null);
+      } catch (err) {
+        if (reqId !== statusReqIdRef.current || isAbortError(err)) {
+          return;
+        }
+        setBannerError(
+          err instanceof Error ? err.message : 'Lost connection to APO Hub',
+        );
+      }
+    },
+    [client],
+  );
 
   useEffect(() => {
     if (!client) {
       return;
     }
-    void refreshStatusAndCounts();
-    const unsubscribe = client.subscribeEvents({
-      onStateChange: setSseState,
-      onAuthError: () => {
-        setBannerError('Control Plane token rejected. Please reconnect.');
-      },
-      onEvent: (_name, ev) => {
-        if (ev && typeof ev.event_seq === 'number') {
-          setLatestSeq((prev) => Math.max(prev, ev.event_seq));
-        }
+
+    let cancelled = false;
+    let unsubscribe: (() => void) | null = null;
+    const bootController = new AbortController();
+
+    const scheduleDebouncedRefresh = () => {
+      if (refreshTimerRef.current !== null) {
+        clearTimeout(refreshTimerRef.current);
+      }
+      refreshTimerRef.current = setTimeout(() => {
+        refreshTimerRef.current = null;
         setRefreshNonce((n) => n + 1);
         void refreshStatusAndCounts();
-      },
-    });
-    return unsubscribe;
+      }, SSE_REFRESH_DEBOUNCE_MS);
+    };
+
+    const startStream = async () => {
+      let seedSeq = initialSeqRef.current;
+      initialSeqRef.current = null;
+
+      try {
+        const [st, pending] = await Promise.all([
+          client.getStatus(bootController.signal),
+          client.listApprovals('pending', bootController.signal),
+        ]);
+        if (cancelled) {
+          return;
+        }
+        setStatus(st);
+        setPendingApprovals(pending.length);
+        setBannerError(null);
+        if (typeof st.current_event_seq === 'number') {
+          seedSeq = Math.max(seedSeq ?? 0, st.current_event_seq);
+        }
+      } catch (err) {
+        if (cancelled || isAbortError(err)) {
+          return;
+        }
+        setBannerError(
+          err instanceof Error ? err.message : 'Lost connection to APO Hub',
+        );
+        // Do not start SSE if initial status failed due to auth rejection (client already unmounted).
+        return;
+      }
+
+      if (cancelled) {
+        return;
+      }
+
+      const initialLastEventId = Math.max(0, seedSeq ?? 0);
+      if (initialLastEventId > 0) {
+        setLatestSeq((prev) => Math.max(prev, initialLastEventId));
+      }
+
+      unsubscribe = client.subscribeEvents({
+        initialLastEventId,
+        onStateChange: setSseState,
+        onEvent: (_name, ev) => {
+          if (ev && typeof ev.event_seq === 'number') {
+            setLatestSeq((prev) => Math.max(prev, ev.event_seq));
+          }
+          scheduleDebouncedRefresh();
+        },
+      });
+    };
+
+    void startStream();
+
+    return () => {
+      cancelled = true;
+      bootController.abort();
+      if (refreshTimerRef.current !== null) {
+        clearTimeout(refreshTimerRef.current);
+        refreshTimerRef.current = null;
+      }
+      unsubscribe?.();
+    };
   }, [client, refreshStatusAndCounts]);
 
   const handleConnected = (
@@ -117,13 +227,13 @@ export function App() {
         // Ignore storage quota errors
       }
     } else {
-      try {
-        sessionStorage.removeItem(SESSION_STORAGE_KEY);
-      } catch {
-        // Ignore storage failures
-      }
+      clearSavedConnection();
     }
+    initialSeqRef.current = initialStatus.current_event_seq ?? 0;
+    setAuthError(null);
+    setBannerError(null);
     setStatus(initialStatus);
+    setLatestSeq(initialStatus.current_event_seq ?? 0);
     setConnection(cfg);
   };
 
@@ -140,6 +250,9 @@ export function App() {
       const yaml = await client.getOpenApiYaml();
       setOpenApiModal(yaml);
     } catch (err) {
+      if (isAbortError(err)) {
+        return;
+      }
       setBannerError(
         err instanceof Error ? err.message : 'Could not load OpenAPI YAML',
       );
@@ -149,7 +262,9 @@ export function App() {
   if (!connection || !client) {
     return (
       <ConnectGate
+        key={authError ?? 'connect-gate'}
         initialBaseUrl=""
+        initialError={authError}
         onConnected={handleConnected}
       />
     );

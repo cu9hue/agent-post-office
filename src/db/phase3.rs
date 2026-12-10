@@ -63,7 +63,7 @@ pub(crate) fn summarize_usage_for_traces_in_tx(
     for rec in &records {
         total_input_tokens = total_input_tokens.saturating_add(rec.input_tokens);
         total_output_tokens = total_output_tokens.saturating_add(rec.output_tokens);
-        total_cost_usd += rec.cost_usd;
+        total_cost_usd = saturating_add_cost_usd(total_cost_usd, rec.cost_usd);
 
         let key = (rec.agent_id.clone(), rec.model.clone());
         let entry = by_key.entry(key).or_insert_with(|| TraceUsageBreakdown {
@@ -76,7 +76,7 @@ pub(crate) fn summarize_usage_for_traces_in_tx(
         });
         entry.input_tokens = entry.input_tokens.saturating_add(rec.input_tokens);
         entry.output_tokens = entry.output_tokens.saturating_add(rec.output_tokens);
-        entry.cost_usd += rec.cost_usd;
+        entry.cost_usd = saturating_add_cost_usd(entry.cost_usd, rec.cost_usd);
         entry.entries += 1;
     }
 
@@ -89,14 +89,127 @@ pub(crate) fn summarize_usage_for_traces_in_tx(
     })
 }
 
+fn value_to_saturated_i64(val: rusqlite::types::Value) -> i64 {
+    match val {
+        rusqlite::types::Value::Integer(i) => i.max(0),
+        rusqlite::types::Value::Real(f) if f.is_finite() && f >= 0.0 => {
+            if f >= i64::MAX as f64 {
+                i64::MAX
+            } else {
+                f as i64
+            }
+        }
+        rusqlite::types::Value::Real(f) if f.is_infinite() && f.is_sign_positive() => i64::MAX,
+        _ => 0,
+    }
+}
+
+fn value_to_clamped_cost(val: rusqlite::types::Value) -> f64 {
+    match val {
+        rusqlite::types::Value::Real(f) => saturating_add_cost_usd(0.0, f),
+        rusqlite::types::Value::Integer(i) if i > 0 => saturating_add_cost_usd(0.0, i as f64),
+        _ => 0.0,
+    }
+}
+
+/// Insert a validated `trace_usage` row + audit log entry + stream event inside an active write tx.
+pub(crate) fn insert_trace_usage_in_tx(
+    conn: &Connection,
+    now: &str,
+    trace_id: &str,
+    message_id: Option<&str>,
+    agent_id: &str,
+    usage: &TraceUsageInput,
+) -> Result<(TraceUsageRecord, StreamEvent), ApoError> {
+    usage.validate()?;
+    let model = usage
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    let id = generate_id("usg");
+    conn.execute(
+        "INSERT INTO trace_usage
+         (id, trace_id, message_id, agent_id, model, input_tokens, output_tokens, cost_usd, recorded_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            id,
+            trace_id,
+            message_id,
+            agent_id,
+            model,
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.cost_usd,
+            now
+        ],
+    )?;
+
+    let details = json!({
+        "usage_id": id,
+        "message_id": message_id,
+        "agent_id": agent_id,
+        "model": model,
+        "input_tokens": usage.input_tokens,
+        "output_tokens": usage.output_tokens,
+        "cost_usd": usage.cost_usd,
+    })
+    .to_string();
+    append_audit_in_tx(
+        conn,
+        now,
+        trace_id,
+        "trace.usage_recorded",
+        agent_id,
+        &details,
+    )?;
+
+    let ev = insert_stream_event_in_tx(
+        conn,
+        now,
+        "trace.usage_recorded",
+        None,
+        Some(agent_id),
+        &json!({
+            "trace_id": trace_id,
+            "usage_id": id,
+            "agent_id": agent_id,
+            "model": model,
+            "input_tokens": usage.input_tokens,
+            "output_tokens": usage.output_tokens,
+            "cost_usd": usage.cost_usd,
+        })
+        .to_string(),
+    )?;
+
+    Ok((
+        TraceUsageRecord {
+            id,
+            trace_id: trace_id.to_string(),
+            message_id: message_id.map(String::from),
+            agent_id: agent_id.to_string(),
+            model,
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            cost_usd: usage.cost_usd,
+            recorded_at: now.to_string(),
+        },
+        ev,
+    ))
+}
+
 impl Database {
-    /// Record token & cost usage correlated to `trace_id`, scoped to an authenticated host and agent session.
+    /// Record token & cost usage correlated to `trace_id`, scoped to an authenticated host,
+    /// verified `session_secret`, and verified agent participation in `trace_id` (and `message_id`).
     #[allow(clippy::too_many_arguments)]
     pub async fn record_trace_usage(
         &self,
+        owner: String,
         host_id: String,
         agent_id: String,
-        session_secret: Option<String>,
+        session_secret: String,
         trace_id: String,
         message_id: Option<String>,
         usage: TraceUsageInput,
@@ -110,18 +223,21 @@ impl Database {
         if agent_id.is_empty() {
             return Err(ApoError::BadRequest("agent_id is required".to_string()));
         }
+        let session_secret = session_secret.trim().to_string();
+        if session_secret.is_empty() {
+            return Err(ApoError::Unauthorized(
+                "missing session_secret".to_string(),
+            ));
+        }
         let message_id = message_id
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let model = usage
-            .model
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let agent_addr = format_address(&agent_id, &owner);
 
         self.write_tx_emitting(move |conn| {
             let now = utc_now_rfc3339();
 
-            // Verify agent_id belongs to authenticated host_id (and session_secret if supplied).
+            // Verify agent_id belongs to authenticated host_id AND session_secret matches.
             let sess_row: Option<(String, String)> = conn
                 .query_row(
                     "SELECT s.host_id, s.session_secret_hash
@@ -136,120 +252,83 @@ impl Database {
                 .optional()?;
 
             let Some((sess_host_id, stored_secret_hash)) = sess_row else {
-                return Err(ApoError::Forbidden(format!(
-                    "unknown or inactive agent_id '{}' for host",
-                    agent_id
-                )));
+                return Err(ApoError::Forbidden(
+                    "agent is not authorized to record usage for this trace".to_string(),
+                ));
             };
             if sess_host_id != host_id {
-                return Err(ApoError::Forbidden(format!(
-                    "agent_id '{}' does not belong to authenticated host '{}'",
-                    agent_id, host_id
-                )));
+                return Err(ApoError::Forbidden(
+                    "agent is not authorized to record usage for this trace".to_string(),
+                ));
             }
-            if let Some(ref raw_secret) = session_secret {
-                let provided_hash = sha256_hex(raw_secret.as_bytes());
-                if !constant_time_eq(&stored_secret_hash, &provided_hash) {
-                    return Err(ApoError::Unauthorized(
-                        "invalid session_secret for agent_id".to_string(),
+            let provided_hash = sha256_hex(session_secret.as_bytes());
+            if !constant_time_eq(&stored_secret_hash, &provided_hash) {
+                return Err(ApoError::Unauthorized(
+                    "invalid session_secret for agent_id".to_string(),
+                ));
+            }
+
+            // Require the calling agent's address to have participated in `trace_id`
+            // (either directly in `messages` or via `thread_participants`), returning a uniform
+            // 403 Forbidden without leaking foreign trace or message existence.
+            let participated_in_trace: bool = conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM messages m
+                    WHERE m.trace_id = ?1
+                      AND (
+                          m.from_addr = ?2
+                          OR m.to_addr = ?2
+                          OR EXISTS(
+                              SELECT 1 FROM thread_participants tp
+                              WHERE tp.thread_id = m.thread_id
+                                AND tp.participant_addr = ?2
+                          )
+                      )
+                 )",
+                params![trace_id, agent_addr],
+                |r| Ok(r.get::<_, i64>(0)? != 0),
+            )?;
+            if !participated_in_trace {
+                return Err(ApoError::Forbidden(
+                    "agent is not authorized to record usage for this trace".to_string(),
+                ));
+            }
+
+            if let Some(ref mid) = message_id {
+                let participated_in_msg: bool = conn.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM messages m
+                        WHERE m.id = ?1
+                          AND m.trace_id = ?2
+                          AND (
+                              m.from_addr = ?3
+                              OR m.to_addr = ?3
+                              OR EXISTS(
+                                  SELECT 1 FROM thread_participants tp
+                                  WHERE tp.thread_id = m.thread_id
+                                    AND tp.participant_addr = ?3
+                              )
+                          )
+                     )",
+                    params![mid, trace_id, agent_addr],
+                    |r| Ok(r.get::<_, i64>(0)? != 0),
+                )?;
+                if !participated_in_msg {
+                    return Err(ApoError::Forbidden(
+                        "agent is not authorized to record usage for this trace".to_string(),
                     ));
                 }
             }
 
-            if let Some(ref mid) = message_id {
-                let msg_trace: Option<String> = conn
-                    .query_row(
-                        "SELECT trace_id FROM messages WHERE id = ?1",
-                        params![mid],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                match msg_trace {
-                    Some(actual_trace) if actual_trace == trace_id => {}
-                    Some(actual_trace) => {
-                        return Err(ApoError::BadRequest(format!(
-                            "message_id '{}' belongs to trace '{}', not '{}'",
-                            mid, actual_trace, trace_id
-                        )));
-                    }
-                    None => {
-                        return Err(ApoError::NotFound(format!(
-                            "message_id not found: {}",
-                            mid
-                        )));
-                    }
-                }
-            }
-
-            let id = generate_id("usg");
-            conn.execute(
-                "INSERT INTO trace_usage
-                 (id, trace_id, message_id, agent_id, model, input_tokens, output_tokens, cost_usd, recorded_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    id,
-                    trace_id,
-                    message_id,
-                    agent_id,
-                    model,
-                    usage.input_tokens,
-                    usage.output_tokens,
-                    usage.cost_usd,
-                    now
-                ],
-            )?;
-
-            let details = json!({
-                "usage_id": id,
-                "message_id": message_id,
-                "agent_id": agent_id,
-                "model": model,
-                "input_tokens": usage.input_tokens,
-                "output_tokens": usage.output_tokens,
-                "cost_usd": usage.cost_usd,
-            })
-            .to_string();
-            append_audit_in_tx(
+            let (rec, ev) = insert_trace_usage_in_tx(
                 conn,
                 &now,
                 &trace_id,
-                "trace.usage_recorded",
+                message_id.as_deref(),
                 &agent_id,
-                &details,
+                &usage,
             )?;
-
-            let ev = insert_stream_event_in_tx(
-                conn,
-                &now,
-                "trace.usage_recorded",
-                None,
-                Some(&agent_id),
-                &json!({
-                    "trace_id": trace_id,
-                    "usage_id": id,
-                    "agent_id": agent_id,
-                    "model": model,
-                    "input_tokens": usage.input_tokens,
-                    "output_tokens": usage.output_tokens,
-                    "cost_usd": usage.cost_usd,
-                })
-                .to_string(),
-            )?;
-
-            Ok((
-                TraceUsageRecord {
-                    id,
-                    trace_id,
-                    message_id,
-                    agent_id,
-                    model,
-                    input_tokens: usage.input_tokens,
-                    output_tokens: usage.output_tokens,
-                    cost_usd: usage.cost_usd,
-                    recorded_at: now,
-                },
-                vec![ev],
-            ))
+            Ok((rec, vec![ev]))
         })
         .await
     }
@@ -467,11 +546,9 @@ impl Database {
                 let message_count = msgs.len() as i64;
                 let mut trust_set = BTreeSet::new();
                 let mut lane_set = BTreeSet::new();
-                let mut trace_set = BTreeSet::new();
                 for m in &msgs {
                     trust_set.insert(m.trust_tier.clone());
                     lane_set.insert(m.lane.clone());
-                    trace_set.insert(m.trace_id.clone());
                 }
 
                 let latest_message = msgs.last().cloned();
@@ -479,8 +556,27 @@ impl Database {
                     Some(m) => load_message_state(conn, &m.id).ok().map(|s| s.state),
                     None => None,
                 };
-                let trace_ids: Vec<String> = trace_set.into_iter().collect();
-                let usage = summarize_usage_for_traces_in_tx(conn, &trace_ids)?;
+                let (total_input_tokens, total_output_tokens, total_cost_usd) = conn.query_row(
+                    "SELECT
+                        COALESCE(SUM(tu.input_tokens), 0),
+                        COALESCE(SUM(tu.output_tokens), 0),
+                        COALESCE(SUM(tu.cost_usd), 0.0)
+                     FROM trace_usage tu
+                     WHERE tu.trace_id IN (
+                         SELECT DISTINCT m.trace_id FROM messages m WHERE m.thread_id = ?1
+                     )",
+                    params![thread.thread_id],
+                    |r| {
+                        let in_v: rusqlite::types::Value = r.get(0)?;
+                        let out_v: rusqlite::types::Value = r.get(1)?;
+                        let cost_v: rusqlite::types::Value = r.get(2)?;
+                        Ok((
+                            value_to_saturated_i64(in_v),
+                            value_to_saturated_i64(out_v),
+                            value_to_clamped_cost(cost_v),
+                        ))
+                    },
+                )?;
 
                 out.push(ThreadSummary {
                     thread,
@@ -490,9 +586,9 @@ impl Database {
                     latest_state,
                     trust_tiers: trust_set.into_iter().collect(),
                     lanes: lane_set.into_iter().collect(),
-                    total_input_tokens: usage.total_input_tokens,
-                    total_output_tokens: usage.total_output_tokens,
-                    total_cost_usd: usage.total_cost_usd,
+                    total_input_tokens,
+                    total_output_tokens,
+                    total_cost_usd,
                 });
             }
             Ok(out)

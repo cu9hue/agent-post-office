@@ -755,11 +755,19 @@ pub async fn execute_approved_proposal(
 // SSRF-Safe Approval Webhook Notification Push
 // -----------------------------------------------------------------------------
 
+/// Validate a `[notifications].webhook_url` for SSRF safety (default: blocks private/RFC1918/ULA/CGNAT).
+pub fn validate_webhook_url(raw: &str) -> Result<url::Url, String> {
+    validate_webhook_url_with_opts(raw, false)
+}
+
 /// Validate a `[notifications].webhook_url` for SSRF safety:
 /// - Scheme MUST be `https` or `http`.
-/// - Rejects link-local / cloud metadata IPs (`169.254.0.0/16`, IPv4-mapped `::ffff:169.254.0.0/112`,
-///   `fe80::/10`, `fd00:ec2::254`, `0.0.0.0`, `::`).
-pub fn validate_webhook_url(raw: &str) -> Result<url::Url, String> {
+/// - Rejects embedded URL userinfo (`username`/`password`).
+/// - Rejects link-local / cloud metadata IPs (`169.254.0.0/16`, `100.100.100.200`, `0.0.0.0/8`,
+///   IPv4-mapped/compatible IPv6 via `v6.to_ipv4()`, NAT64 `64:ff9b::/96`, `fe80::/10`, `fec0::/10`,
+///   `fd00:ec2::254`, `::`, broadcast, multicast) and `*.internal` (with trailing dots normalized).
+/// - Blocks RFC1918, ULA (`fc00::/7`), and CGNAT (`100.64.0.0/10`) unless `allow_private` is `true`.
+pub fn validate_webhook_url_with_opts(raw: &str, allow_private: bool) -> Result<url::Url, String> {
     let parsed = url::Url::parse(raw.trim()).map_err(|e| format!("invalid webhook_url: {}", e))?;
     match parsed.scheme() {
         "https" | "http" => {}
@@ -767,23 +775,25 @@ pub fn validate_webhook_url(raw: &str) -> Result<url::Url, String> {
             return Err(format!("disallowed webhook scheme '{}'", other));
         }
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("disallowed userinfo in webhook_url".to_string());
+    }
     let Some(host) = parsed.host() else {
         return Err("webhook_url missing host".to_string());
     };
     match host {
         url::Host::Ipv4(ip) => {
-            if is_blocked_ip(IpAddr::V4(ip)) {
+            if is_blocked_ip_with_opts(IpAddr::V4(ip), allow_private) {
                 return Err(format!("disallowed webhook IPv4 address {}", ip));
             }
         }
         url::Host::Ipv6(ip) => {
-            if is_blocked_ip(IpAddr::V6(ip)) {
+            if is_blocked_ip_with_opts(IpAddr::V6(ip), allow_private) {
                 return Err(format!("disallowed webhook IPv6 address {}", ip));
             }
         }
         url::Host::Domain(dom) => {
-            let lower = dom.to_ascii_lowercase();
-            if lower == "metadata.google.internal" || lower.ends_with(".internal") {
+            if is_disallowed_metadata_domain(dom) {
                 return Err(format!("disallowed metadata domain {}", dom));
             }
         }
@@ -791,25 +801,91 @@ pub fn validate_webhook_url(raw: &str) -> Result<url::Url, String> {
     Ok(parsed)
 }
 
-pub(crate) fn is_blocked_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_loopback_domain(dom: &str) -> bool {
+    dom.trim_end_matches('.').eq_ignore_ascii_case("localhost")
+}
+
+pub(crate) fn is_disallowed_metadata_domain(dom: &str) -> bool {
+    let normalized = dom.trim_end_matches('.').to_ascii_lowercase();
+    normalized.is_empty()
+        || normalized == "metadata.google.internal"
+        || normalized.ends_with(".internal")
+        || normalized == "internal"
+}
+
+pub fn is_loopback_ip(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => {
-            v4.is_link_local()       // 169.254.0.0/16 (includes AWS/GCP metadata 169.254.169.254)
-                || v4.is_unspecified() // 0.0.0.0
-                || v4.is_broadcast()
-                || v4.is_multicast()
-        }
+        IpAddr::V4(v4) => v4.is_loopback(),
         IpAddr::V6(v6) => {
-            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
-                return is_blocked_ip(IpAddr::V4(mapped_v4));
-            }
-            let segs = v6.segments();
-            v6.is_unspecified()
-                || v6.is_multicast()
-                || (segs[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
-                || (segs[0] == 0xfd00 && segs[1] == 0x0ec2) // AWS IPv6 IMDS fd00:ec2::254
+            v6.is_loopback() || v6.to_ipv4().is_some_and(|v4| v4.is_loopback())
         }
     }
+}
+
+pub fn is_blocked_ip_with_opts(ip: IpAddr, allow_private: bool) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            let always_blocked = v4.is_link_local() // 169.254.0.0/16 (AWS/GCP/Azure IMDS)
+                || v4.is_unspecified()
+                || oct[0] == 0 // 0.0.0.0/8
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || oct == [100, 100, 100, 200]; // Alibaba Cloud metadata
+            if always_blocked {
+                return true;
+            }
+            if !allow_private {
+                let is_cgnat = oct[0] == 100 && (oct[1] & 0xc0) == 64; // 100.64.0.0/10
+                if v4.is_private() || is_cgnat {
+                    return true;
+                }
+            }
+            false
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                return false;
+            }
+            // Catch both IPv4-mapped (::ffff:a.b.c.d) and IPv4-compatible (::a.b.c.d) IPv6 addresses.
+            if let Some(embedded_v4) = v6.to_ipv4() {
+                return embedded_v4.is_loopback()
+                    || is_blocked_ip_with_opts(IpAddr::V4(embedded_v4), allow_private);
+            }
+            let segs = v6.segments();
+            let is_nat64_well_known = segs[0] == 0x0064
+                && segs[1] == 0xff9b
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0; // 64:ff9b::/96
+            let is_nat64_local =
+                segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001; // 64:ff9b:1::/48
+            let always_blocked = v6.is_unspecified()
+                || v6.is_multicast()
+                || (segs[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+                || (segs[0] & 0xffc0) == 0xfec0 // fec0::/10 deprecated site-local
+                || (segs[0] == 0xfd00 && segs[1] == 0x0ec2) // AWS IPv6 IMDS fd00:ec2::254
+                || is_nat64_well_known
+                || is_nat64_local;
+            if always_blocked {
+                return true;
+            }
+            if !allow_private && (segs[0] & 0xfe00) == 0xfc00 {
+                // fc00::/7 Unique Local Addresses (ULA)
+                return true;
+            }
+            false
+        }
+    }
+}
+
+pub fn is_blocked_resolved_ip(
+    ip: IpAddr,
+    is_loopback_hostname: bool,
+    allow_private: bool,
+) -> bool {
+    is_blocked_ip_with_opts(ip, allow_private) || (!is_loopback_hostname && is_loopback_ip(ip))
 }
 
 /// Fire an async SSRF-safe webhook POST for `approval_requested` events (static metadata only).
@@ -822,7 +898,8 @@ pub fn dispatch_approval_webhook(app: &Arc<AppState>, approval: &Approval, messa
     if raw_url.is_empty() {
         return;
     }
-    let parsed_url = match validate_webhook_url(&raw_url) {
+    let allow_private = app.config.notifications.allow_private_webhook_ips;
+    let parsed_url = match validate_webhook_url_with_opts(&raw_url, allow_private) {
         Ok(u) => u,
         Err(reason) => {
             tracing::warn!("skipping unsafe approval webhook URL: {}", reason);
@@ -846,14 +923,24 @@ pub fn dispatch_approval_webhook(app: &Arc<AppState>, approval: &Approval, messa
             return;
         };
 
-        // For DNS hostnames, resolve and verify all target IPs and pin the validated SocketAddr
-        // so DNS rebinding cannot redirect to link-local / cloud metadata endpoints.
-        let send_res = match parsed_url.host() {
-            Some(url::Host::Domain(domain)) => {
+        // For DNS hostnames, resolve with timeout, verify all target IPs, and pin ALL validated
+        // SocketAddrs so DNS rebinding cannot redirect to loopback, private, or cloud metadata IPs.
+        let domain_owned = match parsed_url.host() {
+            Some(url::Host::Domain(d)) => Some(d.to_string()),
+            _ => None,
+        };
+        let send_res = match domain_owned {
+            Some(domain) => {
                 let port = parsed_url.port_or_known_default().unwrap_or(443);
-                let addrs = match tokio::net::lookup_host((domain, port)).await {
-                    Ok(iter) => iter.collect::<Vec<_>>(),
-                    Err(e) => {
+                let is_loopback_host = is_loopback_domain(&domain);
+                let lookup_res = tokio::time::timeout(
+                    StdDuration::from_secs(5),
+                    tokio::net::lookup_host((domain.as_str(), port)),
+                )
+                .await;
+                let addrs = match lookup_res {
+                    Ok(Ok(iter)) => iter.collect::<Vec<_>>(),
+                    Ok(Err(e)) => {
                         tracing::warn!(
                             approval_id = %approval_id,
                             "approval webhook DNS lookup failed for {}: {}",
@@ -862,12 +949,23 @@ pub fn dispatch_approval_webhook(app: &Arc<AppState>, approval: &Approval, messa
                         );
                         return;
                     }
+                    Err(_) => {
+                        tracing::warn!(
+                            approval_id = %approval_id,
+                            "approval webhook DNS lookup timed out for {}",
+                            domain
+                        );
+                        return;
+                    }
                 };
                 if addrs.is_empty() {
                     tracing::warn!(approval_id = %approval_id, "approval webhook DNS returned no addresses");
                     return;
                 }
-                if let Some(bad) = addrs.iter().find(|a| is_blocked_ip(a.ip())) {
+                if let Some(bad) = addrs
+                    .iter()
+                    .find(|a| is_blocked_resolved_ip(a.ip(), is_loopback_host, allow_private))
+                {
                     tracing::warn!(
                         approval_id = %approval_id,
                         ip = %bad.ip(),
@@ -875,18 +973,18 @@ pub fn dispatch_approval_webhook(app: &Arc<AppState>, approval: &Approval, messa
                     );
                     return;
                 }
-                let pinned = addrs[0];
                 let Ok(pinned_client) = reqwest::Client::builder()
                     .timeout(StdDuration::from_secs(5))
                     .redirect(reqwest::redirect::Policy::none())
-                    .resolve(domain, pinned)
+                    .no_proxy()
+                    .resolve_to_addrs(&domain, &addrs)
                     .build()
                 else {
                     return;
                 };
                 pinned_client.post(parsed_url).json(&payload).send().await
             }
-            _ => {
+            None => {
                 app_clone
                     .webhook_http
                     .post(parsed_url)

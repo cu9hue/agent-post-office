@@ -1319,23 +1319,18 @@ fn cmd_audit_verify(
     }
     let db = Database::open(Path::new(&cfg.db_path))?;
 
-    let mut report = if let Some(explicit_cp) = checkpoints_override {
-        let mut r = db
-            .verify_audit_keyring_sync(Some(&explicit_cp), &keyring)
-            .map_err(|e| anyhow!("{}", e))?;
-        if !explicit_cp.exists() && r.errors.is_empty() {
-            r.errors.push(format!(
-                "explicit checkpoint file missing at {}",
-                explicit_cp.display()
-            ));
-            r.valid = false;
-        }
-        r
+    let sources = if let Some(explicit_cp) = checkpoints_override {
+        vec![apo::db::audit::CheckpointSource {
+            label: None,
+            path: explicit_cp,
+            require_non_empty: true,
+        }]
     } else {
-        let cp_path = expand_tilde(&cfg.checkpoint_path);
-        let mut combined = db
-            .verify_audit_keyring_sync(Some(&cp_path), &keyring)
-            .map_err(|e| anyhow!("{}", e))?;
+        let mut list = vec![apo::db::audit::CheckpointSource {
+            label: None,
+            path: expand_tilde(&cfg.checkpoint_path),
+            require_non_empty: false,
+        }];
         if let Some(mirror_raw) = cfg
             .audit
             .mirror_file
@@ -1343,20 +1338,18 @@ fn cmd_audit_verify(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let mp = expand_tilde(mirror_raw);
-            let mirror_report = db
-                .verify_audit_keyring_sync(Some(&mp), &keyring)
-                .map_err(|e| anyhow!("{}", e))?;
-            combined.checkpoints_verified += mirror_report.checkpoints_verified;
-            for err in mirror_report.errors {
-                combined.errors.push(format!("mirror: {}", err));
-            }
-            combined.valid = combined.errors.is_empty();
+            list.push(apo::db::audit::CheckpointSource {
+                label: Some("mirror".to_string()),
+                path: expand_tilde(mirror_raw),
+                require_non_empty: true,
+            });
         }
-        combined
+        list
     };
 
-    report.valid = report.errors.is_empty();
+    let report = db
+        .verify_audit_keyring_sources_sync(&sources, &keyring)
+        .map_err(|e| anyhow!("{}", e))?;
 
     if as_json {
         println!("{}", serde_json::to_string_pretty(&report)?);

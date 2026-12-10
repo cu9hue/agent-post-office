@@ -453,7 +453,7 @@ impl AuditCheckpoint {
 }
 
 /// Create or atomically replace a secret file with `0600` permissions before any bytes are written,
-/// preventing permission TOCTOU windows.
+/// using `fchmod` on the open descriptor to prevent permission TOCTOU windows.
 pub fn write_secret_file_0600(path: &Path, contents: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -475,13 +475,27 @@ pub fn write_secret_file_0600(path: &Path, contents: &[u8]) -> Result<()> {
     let mut file = opts
         .open(&tmp_path)
         .with_context(|| format!("create secret temp file {}", tmp_path.display()))?;
+    set_open_file_mode_0600(&file)?;
     file.write_all(contents)?;
     file.sync_all()?;
     drop(file);
 
-    set_file_mode_0600(&tmp_path)?;
     std::fs::rename(&tmp_path, path)
         .with_context(|| format!("rename secret file into {}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+pub fn set_open_file_mode_0600(file: &std::fs::File) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = file.metadata()?.permissions();
+    perms.set_mode(0o600);
+    file.set_permissions(perms)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn set_open_file_mode_0600(_file: &std::fs::File) -> Result<()> {
     Ok(())
 }
 

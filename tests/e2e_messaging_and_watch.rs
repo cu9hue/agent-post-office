@@ -80,6 +80,7 @@ async fn e2e_two_agent_messaging_sse_replay_resync_halt_and_jsonrpc_compliance()
         notifications: NotificationsConfig {
             backend: "none".into(),
             webhook_url: String::new(),
+            allow_private_webhook_ips: false,
         },
         headless_workers: Vec::new(),
     };

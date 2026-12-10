@@ -752,10 +752,48 @@ impl Database {
         ttl_secs: i64,
         limits: BrokerLimits,
     ) -> Result<SendMessageResult, ApoError> {
+        self.send_internal_message_with_usage(
+            owner,
+            sender_session,
+            sender_host,
+            to_raw,
+            body,
+            subject,
+            kind,
+            thread_id,
+            client_msg_id,
+            structured_json,
+            ttl_secs,
+            limits,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_internal_message_with_usage(
+        &self,
+        owner: String,
+        sender_session: Session,
+        sender_host: Host,
+        to_raw: String,
+        body: String,
+        subject: Option<String>,
+        kind: String,
+        thread_id: Option<String>,
+        client_msg_id: Option<String>,
+        structured_json: Option<String>,
+        ttl_secs: i64,
+        limits: BrokerLimits,
+        usage: Option<TraceUsageInput>,
+    ) -> Result<SendMessageResult, ApoError> {
         if ttl_secs <= 0 {
             return Err(ApoError::BadRequest(
                 "ttl_secs must be positive".to_string(),
             ));
+        }
+        if let Some(ref u) = usage {
+            u.validate()?;
         }
         let sender_tier = Tier::parse(&sender_host.tier)?;
         let (to_agent_id, target_owner) = parse_address(&to_raw, &owner)?;
@@ -1042,15 +1080,31 @@ impl Database {
                 &audit_details,
             )?;
 
+            let mut emitted = vec![stream_ev];
+            if let Some(ref u) = usage {
+                let (_, usage_ev) = crate::db::phase3::insert_trace_usage_in_tx(
+                    conn,
+                    &now,
+                    &trace_id,
+                    Some(&msg_id),
+                    &sender_session.agent_id,
+                    u,
+                )?;
+                emitted.push(usage_ev);
+            }
+
+            let committed_event_seq = emitted
+                .last()
+                .map(|e| e.event_seq)
+                .unwrap_or(0);
             let message = load_message(conn, &msg_id)?;
             let state = load_message_state(conn, &msg_id)?;
-            let emitted = vec![stream_ev.clone()];
 
             Ok((
                 SendMessageResult {
                     message,
                     state,
-                    committed_event_seq: stream_ev.event_seq,
+                    committed_event_seq,
                     stream_events: emitted.clone(),
                     was_duplicate: false,
                 },
@@ -1073,10 +1127,42 @@ impl Database {
         ttl_secs: i64,
         limits: BrokerLimits,
     ) -> Result<SendMessageResult, ApoError> {
+        self.reply_message_with_usage(
+            owner,
+            sender_session,
+            sender_host,
+            in_reply_to,
+            body,
+            client_msg_id,
+            fence_token,
+            ttl_secs,
+            limits,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn reply_message_with_usage(
+        &self,
+        owner: String,
+        sender_session: Session,
+        sender_host: Host,
+        in_reply_to: String,
+        body: String,
+        client_msg_id: Option<String>,
+        fence_token: Option<String>,
+        ttl_secs: i64,
+        limits: BrokerLimits,
+        usage: Option<TraceUsageInput>,
+    ) -> Result<SendMessageResult, ApoError> {
         if ttl_secs <= 0 {
             return Err(ApoError::BadRequest(
                 "ttl_secs must be positive".to_string(),
             ));
+        }
+        if let Some(ref u) = usage {
+            u.validate()?;
         }
         let sender_tier = Tier::parse(&sender_host.tier)?;
         let from_addr = format_address(&sender_session.agent_id, &owner);
@@ -1442,6 +1528,20 @@ impl Database {
                     })
                     .to_string(),
                 )?;
+
+                let mut committed_seq = committed_seq;
+                if let Some(ref u) = usage {
+                    let (_, usage_ev) = crate::db::phase3::insert_trace_usage_in_tx(
+                        conn,
+                        &now,
+                        &trace_id,
+                        Some(&msg_id),
+                        &sender_session.agent_id,
+                        u,
+                    )?;
+                    committed_seq = usage_ev.event_seq;
+                    emitted_events.push(usage_ev);
+                }
 
                 let message = load_message(conn, &msg_id)?;
                 let state = load_message_state(conn, &msg_id)?;
@@ -2150,6 +2250,10 @@ impl Database {
         self.read(read_min_retained_in_tx).await
     }
 
+    pub async fn get_current_event_seq(&self) -> Result<i64, ApoError> {
+        self.read(current_max_stream_seq).await
+    }
+
     pub async fn set_min_retained_event_seq(&self, min_seq: i64) -> Result<(), ApoError> {
         self.write_tx(move |conn| {
             conn.execute(
@@ -2410,6 +2514,31 @@ impl Database {
     ) -> Result<AuditVerifyReport, ApoError> {
         self.read(move |conn| {
             verify_audit_chain_keyring(conn, checkpoint_path.as_deref(), &trusted_keys)
+                .map_err(ApoError::Internal)
+        })
+        .await
+    }
+
+    pub fn verify_audit_keyring_sources_sync(
+        &self,
+        sources: &[crate::db::audit::CheckpointSource],
+        trusted_keys: &[(String, String)],
+    ) -> Result<AuditVerifyReport, ApoError> {
+        let srcs = sources.to_vec();
+        let ring = trusted_keys.to_vec();
+        self.read_sync(|conn| {
+            crate::db::audit::verify_audit_chain_keyring_sources(conn, &srcs, &ring)
+                .map_err(ApoError::Internal)
+        })
+    }
+
+    pub async fn verify_audit_keyring_sources(
+        &self,
+        sources: Vec<crate::db::audit::CheckpointSource>,
+        trusted_keys: Vec<(String, String)>,
+    ) -> Result<AuditVerifyReport, ApoError> {
+        self.read(move |conn| {
+            crate::db::audit::verify_audit_chain_keyring_sources(conn, &sources, &trusted_keys)
                 .map_err(ApoError::Internal)
         })
         .await
