@@ -1,8 +1,8 @@
 use anyhow::Result;
 use rusqlite::Connection;
 
-/// Complete 16-table SQLite WAL schema + 7 indexes + 6 immutability triggers
-/// strictly matching RFC-0001 Section 10.1.
+/// Complete SQLite WAL schema: 16 core RFC-0001 Section 10.1 tables + additive `trace_usage`
+/// (17 tables total), 10 operational indexes, and 6 immutability triggers.
 pub const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS hosts (
     host_id             TEXT PRIMARY KEY,

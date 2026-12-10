@@ -162,12 +162,6 @@ pub struct Halt {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ClaimedMessage {
-    pub message: Message,
-    pub state: MessageState,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SendMessageResult {
     pub message: Message,
     pub state: MessageState,
@@ -178,7 +172,7 @@ pub struct SendMessageResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckInboxResult {
-    pub messages: Vec<ClaimedMessage>,
+    pub messages: Vec<MessageWithState>,
     pub committed_event_seq: i64,
     pub stream_events: Vec<StreamEvent>,
     pub session_tainted: bool,

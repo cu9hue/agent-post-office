@@ -201,7 +201,7 @@ paths:
     post:
       tags: [Approvals]
       operationId: mintApprovalBootstrapNonce
-      summary: Mint a single-use 60-second bootstrap nonce for opening an approval in the loopback UI
+      summary: Mint a single-use 120-second bootstrap nonce for opening an approval in the loopback UI
       parameters:
         - name: id
           in: path

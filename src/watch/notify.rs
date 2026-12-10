@@ -46,7 +46,7 @@ pub fn build_notification_argv(
             }
             Some(("terminal-notifier".to_string(), args))
         }
-        "notifier_app" => {
+        "notifier_app" | "both" => {
             let bin = notifier_app_binary();
             if bin.exists() {
                 let mut args = vec![
@@ -55,7 +55,7 @@ pub fn build_notification_argv(
                     "--message".to_string(),
                     message.to_string(),
                 ];
-                if let Some(u) = url {
+                if let Some(u) = url.filter(|u| u.starts_with("http://") || u.starts_with("https://")) {
                     args.push("--url".to_string());
                     args.push(u.to_string());
                 }
@@ -94,10 +94,11 @@ pub async fn send_notification(
     message: &str,
     url: Option<&str>,
 ) -> Result<()> {
-    if cfg.backend == "none" {
+    let backend = cfg.backend.trim().to_ascii_lowercase();
+    if backend == "none" {
         return Ok(());
     }
-    if cfg.backend == "webhook" {
+    if backend == "webhook" || backend == "both" {
         let raw_url = cfg.webhook_url.trim();
         if !raw_url.is_empty() {
             let parsed_url = crate::server::audit_mirror::validate_mirror_webhook_url_with_opts(
@@ -123,10 +124,12 @@ pub async fn send_notification(
                 .send()
                 .await;
         }
-        return Ok(());
+        if backend == "webhook" {
+            return Ok(());
+        }
     }
 
-    if let Some((prog, args)) = build_notification_argv(&cfg.backend, title, message, url) {
+    if let Some((prog, args)) = build_notification_argv(&backend, title, message, url) {
         let _ = tokio::task::spawn_blocking(move || {
             let _ = Command::new(&prog).args(&args).status();
         })

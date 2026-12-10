@@ -37,11 +37,6 @@ pub struct Database {
     path: PathBuf,
     writer_tx: mpsc::Sender<WriteJob>,
     broadcaster: Arc<RwLock<Option<broadcast::Sender<StreamEvent>>>>,
-    _guard: Arc<WriterGuard>,
-}
-
-struct WriterGuard {
-    _marker: (),
 }
 
 impl Database {
@@ -84,7 +79,6 @@ impl Database {
             path: path.to_path_buf(),
             writer_tx: tx,
             broadcaster: Arc::new(RwLock::new(None)),
-            _guard: Arc::new(WriterGuard { _marker: () }),
         })
     }
 
@@ -1644,7 +1638,7 @@ impl Database {
                     }
                     let message = load_message(conn, &msg_id)?;
                     let state = load_message_state(conn, &msg_id)?;
-                    claimed.push(ClaimedMessage { message, state });
+                    claimed.push(MessageWithState { message, state });
                 }
             }
 

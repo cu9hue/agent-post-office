@@ -166,7 +166,7 @@ pub fn check_send_policy(
             ));
         }
         return Err(ApoError::Forbidden(
-            "external_federation_disabled: cross-owner federation is not enabled in Phase 1"
+            "external_contact_not_allowlisted: target owner is not an allowlisted contact"
                 .to_string(),
         ));
     }

@@ -54,24 +54,8 @@ pub fn spawn_outbox_dispatcher(
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let http = match reqwest::Client::builder()
-            .timeout(StdDuration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .build()
-        {
-            Ok(client) => client,
-            Err(err) => {
-                tracing::error!(
-                    "outbox dispatcher failed to build hardened HTTP client (failing closed): {}",
-                    err
-                );
-                return;
-            }
-        };
-
         loop {
-            process_due_outbox_batch(&app, &http).await;
+            process_due_outbox_batch(&app).await;
 
             // Read-only peek of the earliest pending retry timestamp avoids idle write-lock polling.
             let sleep_dur = match app.db.next_due_outbox_at().await {
@@ -103,7 +87,7 @@ pub fn spawn_outbox_dispatcher(
 }
 
 /// Run one immediate sweep of due `outbox` rows (callable by background loop and tests).
-pub async fn process_due_outbox_batch(app: &Arc<AppState>, http: &reqwest::Client) {
+pub async fn process_due_outbox_batch(app: &Arc<AppState>) {
     let claimed = match app.db.claim_due_outbox_items(16, OUTBOX_LOCK_SECS).await {
         Ok(rows) => rows,
         Err(e) => {
@@ -132,13 +116,12 @@ pub async fn process_due_outbox_batch(app: &Arc<AppState>, http: &reqwest::Clien
             app.wake_outbox();
             break;
         }
-        dispatch_single_outbox_item(app, http, item, msg, remote_reply_ref, remote_thread_ref).await;
+        dispatch_single_outbox_item(app, item, msg, remote_reply_ref, remote_thread_ref).await;
     }
 }
 
 async fn dispatch_single_outbox_item(
     app: &Arc<AppState>,
-    _http: &reqwest::Client,
     item: OutboxItem,
     msg: Message,
     remote_reply_ref: Option<String>,

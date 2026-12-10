@@ -1566,12 +1566,7 @@ async fn post_approval_bootstrap_nonce(
     let ui_addr = plane.app.ui_addr.lock().unwrap().unwrap_or_else(|| {
         SocketAddr::from(([127, 0, 0, 1], plane.app.ui_port.load(Ordering::Relaxed)))
     });
-    let auth_url = format!(
-        "http://{}:{}/ui/auth?nonce={}",
-        ui_addr.ip(),
-        ui_addr.port(),
-        nonce
-    );
+    let auth_url = format!("http://{}/ui/auth?nonce={}", ui_addr, nonce);
     Ok(Json(json!({
         "approval_id": approval_id,
         "nonce": nonce,
@@ -1746,9 +1741,9 @@ impl RunningServer {
     /// outbox, and sweeper tasks to drain cleanly before aborting stragglers.
     pub async fn shutdown_and_drain(&mut self) {
         self.shutdown();
-        let handles = std::mem::take(&mut self.task_handles);
+        let mut handles = std::mem::take(&mut self.task_handles);
         let drain = async {
-            for h in handles {
+            for h in &mut handles {
                 let _ = h.await;
             }
         };
@@ -1756,7 +1751,12 @@ impl RunningServer {
             .await
             .is_err()
         {
-            tracing::warn!("timed out waiting for background server tasks to drain");
+            tracing::warn!("timed out waiting for background server tasks to drain; aborting stragglers");
+            for h in &handles {
+                if !h.is_finished() {
+                    h.abort();
+                }
+            }
         }
     }
 }

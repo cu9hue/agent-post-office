@@ -849,7 +849,7 @@ impl Database {
                             structured_json, hop_count, received_at
                      FROM messages
                      WHERE origin_owner = ?1 AND remote_msg_id = ?2",
-                    params![verified_sender, envelope.remote_msg_id],
+                    params![verified_sender, normalized_remote_msg_id],
                     row_to_message,
                 )
                 .optional()?;
@@ -1148,7 +1148,7 @@ impl Database {
                 params![
                     msg_id,
                     verified_sender,
-                    envelope.remote_msg_id,
+                    normalized_remote_msg_id,
                     in_reply_to_local_id,
                     resolved_thread_id,
                     thread_seq,
@@ -1204,7 +1204,7 @@ impl Database {
                     &verified_sender,
                     &json!({
                         "message_id": msg_id,
-                        "remote_msg_id": envelope.remote_msg_id,
+                        "remote_msg_id": normalized_remote_msg_id,
                         "handler_name": envelope.handler_name,
                     })
                     .to_string(),
@@ -1264,7 +1264,7 @@ impl Database {
                     &verified_sender,
                     &json!({
                         "message_id": msg_id,
-                        "remote_msg_id": envelope.remote_msg_id,
+                        "remote_msg_id": normalized_remote_msg_id,
                         "in_reply_to": in_reply_to_local_id,
                         "tainted": true,
                     })
@@ -1340,7 +1340,7 @@ impl Database {
                     &verified_sender,
                     &json!({
                         "message_id": msg_id,
-                        "remote_msg_id": envelope.remote_msg_id,
+                        "remote_msg_id": normalized_remote_msg_id,
                         "approval_id": approval_id,
                         "mode": mode,
                         "proposal_hash": proposal_hash,
@@ -2130,7 +2130,11 @@ impl Database {
                     }
                 }
 
-                let to_addr = parent.from_addr.clone();
+                let to_addr = if parent.from_addr == from_addr {
+                    parent.to_addr.clone()
+                } else {
+                    parent.from_addr.clone()
+                };
                 conn.execute(
                     "UPDATE threads SET next_thread_seq = next_thread_seq + 1, turn_count = turn_count + 1, tainted = 1 WHERE thread_id = ?1",
                     params![parent.thread_id],

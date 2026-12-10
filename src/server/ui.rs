@@ -166,20 +166,26 @@ pub fn build_ui_router(app: Arc<AppState>, addr: SocketAddr) -> Router {
         .with_state(state)
 }
 
+/// Check whether an HTTP `Host` header matches the bound loopback socket address
+/// (`127.0.0.1:<port>` or `[::1]:<port>` via `SocketAddr` formatting) or `localhost:<port>`.
+pub fn is_allowed_loopback_host(host: &str, bound_addr: SocketAddr) -> bool {
+    let allowed_ip = bound_addr.to_string().to_ascii_lowercase();
+    let allowed_localhost = format!("localhost:{}", bound_addr.port());
+    let normalized = host.trim().to_ascii_lowercase();
+    normalized == allowed_ip || normalized == allowed_localhost
+}
+
 /// Strict `Host` header validation (`<bound-loopback-ip>:<port>` or `localhost:<port>`) blocking DNS rebinding.
 async fn enforce_loopback_host_header(
     State(ui): State<UiState>,
     req: Request,
     next: Next,
 ) -> Response {
-    let allowed_ip = format!("{}:{}", ui.addr.ip(), ui.addr.port());
-    let allowed_localhost = format!("localhost:{}", ui.addr.port());
     let host_ok = req
         .headers()
         .get(HOST)
         .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_ascii_lowercase())
-        .is_some_and(|h| h == allowed_ip || h == allowed_localhost);
+        .is_some_and(|h| is_allowed_loopback_host(h, ui.addr));
 
     if !host_ok {
         tracing::warn!("UI request rejected: invalid Host header");

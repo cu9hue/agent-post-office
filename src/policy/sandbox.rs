@@ -185,8 +185,6 @@ pub async fn run_fast_lane_handler_with_permit(
     params: &Value,
     _permit: FastLanePermit,
 ) -> Result<Value, ApoError> {
-    validate_fast_lane_input(handler, params)?;
-
     let stdin_bytes = serde_json::to_vec(params)
         .map_err(|e| ApoError::BadRequest(format!("serialize fast_lane params: {}", e)))?;
 

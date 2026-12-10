@@ -200,6 +200,45 @@ pub(crate) fn insert_trace_usage_in_tx(
     ))
 }
 
+fn verify_host_agent_session_in_tx(
+    conn: &Connection,
+    now: &str,
+    host_id: &str,
+    agent_id: &str,
+    session_secret: &str,
+) -> Result<(), ApoError> {
+    let sess_row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT s.host_id, s.session_secret_hash
+             FROM sessions s
+             JOIN hosts h ON h.host_id = s.host_id
+             WHERE s.agent_id = ?1
+               AND h.revoked_at IS NULL
+               AND (h.expires_at IS NULL OR h.expires_at > ?2)",
+            params![agent_id, now],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+
+    let Some((sess_host_id, stored_secret_hash)) = sess_row else {
+        return Err(ApoError::Forbidden(
+            "agent is not authorized to record usage for this trace".to_string(),
+        ));
+    };
+    if sess_host_id != host_id {
+        return Err(ApoError::Forbidden(
+            "agent is not authorized to record usage for this trace".to_string(),
+        ));
+    }
+    let provided_hash = sha256_hex(session_secret.as_bytes());
+    if !constant_time_eq(&stored_secret_hash, &provided_hash) {
+        return Err(ApoError::Unauthorized(
+            "invalid session_secret for agent_id".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 impl Database {
     /// Read-only verification that `(host_id, agent_id, session_secret)` is valid and the host
     /// is active. Used before consuming per-agent rate-limit buckets so an untrusted host cannot
@@ -223,36 +262,7 @@ impl Database {
 
         self.read(move |conn| {
             let now = utc_now_rfc3339();
-            let sess_row: Option<(String, String)> = conn
-                .query_row(
-                    "SELECT s.host_id, s.session_secret_hash
-                     FROM sessions s
-                     JOIN hosts h ON h.host_id = s.host_id
-                     WHERE s.agent_id = ?1
-                       AND h.revoked_at IS NULL
-                       AND (h.expires_at IS NULL OR h.expires_at > ?2)",
-                    params![agent_id, now],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-
-            let Some((sess_host_id, stored_secret_hash)) = sess_row else {
-                return Err(ApoError::Forbidden(
-                    "agent is not authorized to record usage for this trace".to_string(),
-                ));
-            };
-            if sess_host_id != host_id {
-                return Err(ApoError::Forbidden(
-                    "agent is not authorized to record usage for this trace".to_string(),
-                ));
-            }
-            let provided_hash = sha256_hex(session_secret.as_bytes());
-            if !constant_time_eq(&stored_secret_hash, &provided_hash) {
-                return Err(ApoError::Unauthorized(
-                    "invalid session_secret for agent_id".to_string(),
-                ));
-            }
-            Ok(())
+            verify_host_agent_session_in_tx(conn, &now, &host_id, &agent_id, &session_secret)
         })
         .await
     }
@@ -292,37 +302,7 @@ impl Database {
 
         self.write_tx_emitting(move |conn| {
             let now = utc_now_rfc3339();
-
-            // Verify agent_id belongs to authenticated host_id AND session_secret matches.
-            let sess_row: Option<(String, String)> = conn
-                .query_row(
-                    "SELECT s.host_id, s.session_secret_hash
-                     FROM sessions s
-                     JOIN hosts h ON h.host_id = s.host_id
-                     WHERE s.agent_id = ?1
-                       AND h.revoked_at IS NULL
-                       AND (h.expires_at IS NULL OR h.expires_at > ?2)",
-                    params![agent_id, now],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-
-            let Some((sess_host_id, stored_secret_hash)) = sess_row else {
-                return Err(ApoError::Forbidden(
-                    "agent is not authorized to record usage for this trace".to_string(),
-                ));
-            };
-            if sess_host_id != host_id {
-                return Err(ApoError::Forbidden(
-                    "agent is not authorized to record usage for this trace".to_string(),
-                ));
-            }
-            let provided_hash = sha256_hex(session_secret.as_bytes());
-            if !constant_time_eq(&stored_secret_hash, &provided_hash) {
-                return Err(ApoError::Unauthorized(
-                    "invalid session_secret for agent_id".to_string(),
-                ));
-            }
+            verify_host_agent_session_in_tx(conn, &now, &host_id, &agent_id, &session_secret)?;
 
             // Require the calling agent's address to have participated in `trace_id`
             // (either directly in `messages` or via `thread_participants`), returning a uniform

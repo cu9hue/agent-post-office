@@ -34,7 +34,7 @@ use std::process::Command;
 #[command(
     name = "apo",
     version,
-    about = "Agent Post Office (APO) - Phase 1 Intra-User Hub & Host Runtime"
+    about = "Agent Post Office (APO) - Intra-user hub, Tier 0 coworker links, and Two-Lane federated nodes"
 )]
 struct Cli {
     #[command(subcommand)]

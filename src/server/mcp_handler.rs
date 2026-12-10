@@ -671,7 +671,8 @@ async fn handle_tool_call(
                     let items: Vec<Value> = res
                         .messages
                         .iter()
-                        .map(|c| {
+                        .zip(framed_blocks.iter())
+                        .map(|(c, framed)| {
                             json!({
                                 "id": c.message.id,
                                 "thread_id": c.message.thread_id,
@@ -685,7 +686,7 @@ async fn handle_tool_call(
                                 "state": c.state.state,
                                 "fence_token": c.state.fence_token,
                                 "lease_until": c.state.lease_until,
-                                "framed": frame_untrusted_message(&c.message),
+                                "framed": framed,
                             })
                         })
                         .collect();
@@ -731,7 +732,8 @@ async fn handle_tool_call(
                         messages.iter().map(frame_untrusted_message).collect();
                     let items: Vec<Value> = messages
                         .iter()
-                        .map(|m| {
+                        .zip(framed_blocks.iter())
+                        .map(|(m, framed)| {
                             json!({
                                 "id": m.id,
                                 "thread_seq": m.thread_seq,
@@ -740,7 +742,7 @@ async fn handle_tool_call(
                                 "to_addr": m.to_addr,
                                 "tainted": m.tainted,
                                 "received_at": m.received_at,
-                                "framed": frame_untrusted_message(m),
+                                "framed": framed,
                             })
                         })
                         .collect();

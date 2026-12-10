@@ -475,11 +475,6 @@ impl AuditCheckpoint {
         };
         self.verify_pinned(trusted_pub)
     }
-
-    pub fn verify(&self) -> Result<bool> {
-        let preimage = Self::preimage(self.seq, &self.event_hash, &self.ts, &self.kid);
-        verify_ed25519(&self.public_hex, &preimage, &self.signature_hex)
-    }
 }
 
 /// Create or atomically replace a secret file with `0600` permissions before any bytes are written,

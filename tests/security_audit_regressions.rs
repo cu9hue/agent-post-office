@@ -1,5 +1,5 @@
 use apo::config::{
-    ContactCard, ContactEntry, ContactKey, ContactKind, ContactsConfig, HubConfig,
+    BrokerLimits, ContactCard, ContactEntry, ContactKey, ContactKind, ContactsConfig, HubConfig,
     NotificationsConfig,
 };
 use apo::crypto::{
@@ -11,9 +11,9 @@ use apo::db::Database;
 use apo::policy::sandbox::run_sandboxed_process;
 use apo::policy::{sanitize_display_name, validate_external_id, Tier};
 use apo::server::federation::{build_signed_federation_headers, FEDERATION_MEDIA_TYPE};
-use apo::server::ui::validate_webhook_url;
+use apo::server::ui::{is_allowed_loopback_host, validate_webhook_url};
 use apo::server::{start_server, UpsertSessionResponse, PEER_CLOCK_OFFSET_TTL};
-use apo::watch::notify::send_notification;
+use apo::watch::notify::{build_notification_argv, send_notification};
 use axum::http::header::{DATE, LOCATION};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::IntoResponse;
@@ -1447,3 +1447,162 @@ fn finding9_cli_stdin_env_secrets_and_flag_warnings() {
         pin_stderr
     );
 }
+
+// =============================================================================
+// Pre-smoke cleanup regressions: trimmed remote_msg_id idempotency, IPv6 Host
+// formatting, self-reply target resolution, and notifier `both` / URL guard
+// =============================================================================
+
+#[tokio::test]
+async fn pre_smoke_cleanup_regressions() {
+    // 1. IPv6 SocketAddr Host header & auth_url formatting
+    let ipv6_addr: std::net::SocketAddr = "[::1]:8081".parse().unwrap();
+    assert!(is_allowed_loopback_host("[::1]:8081", ipv6_addr));
+    assert!(is_allowed_loopback_host("localhost:8081", ipv6_addr));
+    assert!(!is_allowed_loopback_host("::1:8081", ipv6_addr));
+    assert!(!is_allowed_loopback_host("evil.example:8081", ipv6_addr));
+    assert_eq!(
+        format!("http://{}/ui/auth?nonce={}", ipv6_addr, "abc"),
+        "http://[::1]:8081/ui/auth?nonce=abc"
+    );
+
+    let ipv4_addr: std::net::SocketAddr = "127.0.0.1:8081".parse().unwrap();
+    assert!(is_allowed_loopback_host("127.0.0.1:8081", ipv4_addr));
+    assert!(is_allowed_loopback_host("localhost:8081", ipv4_addr));
+    assert!(!is_allowed_loopback_host("127.0.0.1:9999", ipv4_addr));
+
+    // 2. Trimmed remote_msg_id idempotency in ingest_federation_inbound
+    let tmp = TempDir::new().unwrap();
+    let db = Database::open(&tmp.path().join("cleanup.db")).unwrap();
+    let contact = ContactEntry {
+        contact_id: Some("bob".into()),
+        kind: Some(ContactKind::Federated),
+        display_name: Some("Bob".into()),
+        trust_tier: Some("org_peer".into()),
+        ..Default::default()
+    };
+    let make_env = |rm_id: &str| FederationEnvelope {
+        protocol_version: "1".into(),
+        remote_msg_id: rm_id.into(),
+        remote_thread_id: None,
+        in_reply_to_remote_id: None,
+        trace_id: Some("trc_trim_test".into()),
+        from_addr: "agent@bob".into(),
+        to_addr: "inbox@alice".into(),
+        kind: "message".into(),
+        handler_name: None,
+        subject: Some("trim".into()),
+        body: Some("hello".into()),
+        structured_params: None,
+        proposal: None,
+        hop_count: 0,
+        ttl_seconds: Some(3600),
+    };
+    let first = db
+        .ingest_federation_inbound(
+            "alice".into(),
+            "bob".into(),
+            contact.clone(),
+            make_env("  rm_trim_1  "),
+            false,
+            None,
+            BrokerLimits::default(),
+            3600,
+        )
+        .await
+        .unwrap();
+    assert!(!first.duplicate);
+    assert_eq!(first.message.remote_msg_id.as_deref(), Some("rm_trim_1"));
+
+    let second = db
+        .ingest_federation_inbound(
+            "alice".into(),
+            "bob".into(),
+            contact.clone(),
+            make_env("rm_trim_1"),
+            false,
+            None,
+            BrokerLimits::default(),
+            3600,
+        )
+        .await
+        .unwrap();
+    assert!(second.duplicate, "trimmed remote_msg_id must deduplicate");
+    assert_eq!(second.task_id, first.task_id);
+
+    // 3. Self-reply target resolution in queue_federated_reply_release_with_usage:
+    //    when parent.from_addr == caller's from_addr, reply to_addr must be parent.to_addr!
+    let (ops_host, _tok) = db
+        .enroll_host_sync("ops-box", Tier::PrivilegedOps, None, "alice")
+        .unwrap();
+    let (ops_sess, _sec) = db
+        .upsert_session(
+            ops_host.clone(),
+            "claude".into(),
+            "sess-self-reply".into(),
+            None,
+            None,
+            Some("ops-agent".into()),
+            false,
+        )
+        .await
+        .unwrap();
+
+    let outbound = db
+        .send_outbound_federated(
+            "alice".into(),
+            ops_sess.clone(),
+            ops_host,
+            "bob".into(),
+            "inbox".into(),
+            contact,
+            Some("initial outbound".into()),
+            Some("hi".into()),
+            "message".into(),
+            None,
+            None,
+            None,
+            None,
+            3600,
+            BrokerLimits::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outbound.message.from_addr, "ops-agent@alice");
+    assert_eq!(outbound.message.to_addr, "inbox@bob");
+
+    let follow_up = db
+        .queue_federated_reply_release_with_usage(
+            "alice".into(),
+            ops_sess,
+            outbound.message.id.clone(),
+            "bob".into(),
+            "follow-up to peer".into(),
+            None,
+            None,
+            3600,
+            BrokerLimits::default(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        follow_up.message.to_addr, "inbox@bob",
+        "replying to own outbound message must target parent.to_addr, not self"
+    );
+
+    // 4. notifier_app / both URL scheme guard (never passes javascript:/file: URLs)
+    if let Some((_prog, args)) = build_notification_argv(
+        "both",
+        "APO",
+        "New message",
+        Some("file:///etc/passwd"),
+    ) {
+        assert!(
+            !args.iter().any(|a| a.contains("file://")),
+            "notifier_app/both must reject non-http(s) URLs: {:?}",
+            args
+        );
+    }
+}
+
