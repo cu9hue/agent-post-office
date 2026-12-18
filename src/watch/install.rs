@@ -24,6 +24,7 @@ pub struct InstallSummary {
     pub token_path: PathBuf,
     pub service_path: Option<PathBuf>,
     pub claude_settings_path: Option<PathBuf>,
+    pub claude_mcp_path: Option<PathBuf>,
     pub agy_hooks_path: Option<PathBuf>,
     pub agy_mcp_path: Option<PathBuf>,
     pub notifier_app_path: Option<PathBuf>,
@@ -136,12 +137,13 @@ pub fn run_install(opts: &InstallOptions) -> Result<InstallSummary> {
         Some(write_watch_service(&opts.user_home, &opts.apo_bin, &config_path)?)
     };
 
-    let (claude_settings_path, agy_hooks_path, agy_mcp_path) = if opts.skip_hooks {
-        (None, None, None)
+    let (claude_settings_path, claude_mcp_path, agy_hooks_path, agy_mcp_path) = if opts.skip_hooks {
+        (None, None, None, None)
     } else {
-        let claude = configure_claude_code(&opts.user_home, &opts.apo_bin, &config_path)?;
+        let (claude_s, claude_m) =
+            configure_claude_code(&opts.user_home, &opts.apo_bin, &config_path)?;
         let (agy_h, agy_m) = configure_antigravity(&opts.user_home, &opts.apo_bin, &config_path)?;
-        (Some(claude), Some(agy_h), Some(agy_m))
+        (Some(claude_s), Some(claude_m), Some(agy_h), Some(agy_m))
     };
 
     let notifier_app_path = if opts.skip_notifier || !cfg!(target_os = "macos") {
@@ -155,6 +157,7 @@ pub fn run_install(opts: &InstallOptions) -> Result<InstallSummary> {
         token_path,
         service_path,
         claude_settings_path,
+        claude_mcp_path,
         agy_hooks_path,
         agy_mcp_path,
         notifier_app_path,
@@ -244,14 +247,15 @@ pub fn systemd_quote(s: &str) -> String {
     format!("\"{}\"", escaped)
 }
 
-/// Wire `apo mcp` and `SessionStart`/`PreToolUse`/`Stop` hooks into `~/.claude/settings.json`.
+/// Wire `SessionStart`/`PreToolUse`/`Stop` hooks into `~/.claude/settings.json` and
+/// user-scope `mcpServers.apo` into `~/.claude.json` (where Claude Code loads user MCP servers).
 /// Item 14: Single-quotes paths, passes `--config`, updates existing APO hook entries in place,
 /// and writes atomically.
 pub fn configure_claude_code(
     user_home: &Path,
     apo_bin: &str,
     config_path: &Path,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, PathBuf)> {
     let settings_path = user_home.join(".claude/settings.json");
     if let Some(parent) = settings_path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -259,25 +263,28 @@ pub fn configure_claude_code(
 
     let mut root = read_json_object_or_empty(&settings_path)?;
 
-    // Register MCP server
-    let mcp_servers = ensure_object_field(&mut root, "mcpServers");
-    mcp_servers.insert(
-        "apo".to_string(),
-        json!({
-            "command": apo_bin,
-            "args": ["mcp", "--config", config_path.to_string_lossy()],
-        }),
-    );
+    // Clean up any stale `mcpServers.apo` previously written to settings.json (Claude Code reads
+    // user-scope MCP servers from `~/.claude.json`, not `~/.claude/settings.json`).
+    if let Some(stale_mcp) = root.get_mut("mcpServers").and_then(|v| v.as_object_mut()) {
+        stale_mcp.remove("apo");
+        if stale_mcp.is_empty() {
+            root.remove("mcpServers");
+        }
+    }
 
     let quoted_bin = shell_single_quote(apo_bin);
     let quoted_cfg = shell_single_quote(&config_path.to_string_lossy());
 
-    // Register or update in place SessionStart, PreToolUse, Stop hooks
+    // Register or update in place SessionStart, PreToolUse (narrowed to mcp__apo__.*), Stop hooks
     let hooks = ensure_object_field(&mut root, "hooks");
-    for event in ["SessionStart", "PreToolUse", "Stop"] {
+    for (event, matcher) in [
+        ("SessionStart", ""),
+        ("PreToolUse", "mcp__apo__.*"),
+        ("Stop", ""),
+    ] {
         let cmd = format!("{} hook claude {} --config {}", quoted_bin, event, quoted_cfg);
         let entry = json!({
-            "matcher": "",
+            "matcher": matcher,
             "hooks": [{ "type": "command", "command": cmd }]
         });
         let arr = hooks
@@ -296,7 +303,22 @@ pub fn configure_claude_code(
     }
 
     write_json_atomic(&settings_path, &Value::Object(root))?;
-    Ok(settings_path)
+
+    // Register user-scope MCP server in `~/.claude.json`
+    let claude_json_path = user_home.join(".claude.json");
+    let mut claude_root = read_json_object_or_empty(&claude_json_path)?;
+    let mcp_servers = ensure_object_field(&mut claude_root, "mcpServers");
+    mcp_servers.insert(
+        "apo".to_string(),
+        json!({
+            "type": "stdio",
+            "command": apo_bin,
+            "args": ["mcp", "--config", config_path.to_string_lossy()],
+        }),
+    );
+    write_json_atomic(&claude_json_path, &Value::Object(claude_root))?;
+
+    Ok((settings_path, claude_json_path))
 }
 
 /// Wire `apo mcp` and `SessionStart`/`PreToolUse`/`Stop` hooks (skipping `PreInvocation`)
@@ -315,14 +337,14 @@ pub fn configure_antigravity(
     // 1. hooks.json (update in place on reinstall, atomic write)
     let hooks_path = config_dir.join("hooks.json");
     let mut hooks_root = read_json_object_or_empty(&hooks_path)?;
-    for event in ["SessionStart", "PreToolUse", "Stop"] {
+    for (event, timeout_ms) in [("SessionStart", 2500), ("PreToolUse", 2500), ("Stop", 500)] {
         let cmd = format!(
             "{} hook antigravity {} --config {}",
             quoted_bin, event, quoted_cfg
         );
         let entry = json!({
             "command": cmd,
-            "timeoutMs": 500
+            "timeoutMs": timeout_ms
         });
         let arr = hooks_root
             .entry(event.to_string())
@@ -428,6 +450,88 @@ end run' -- "$TITLE" "$MSG"
     }
 
     Ok(app_dir)
+}
+
+/// Format the manual service activation command(s) for the current OS.
+pub fn format_service_start_hint(service_path: &Path) -> String {
+    let quoted = shell_single_quote(&service_path.to_string_lossy());
+    if cfg!(target_os = "macos") {
+        let uid = current_euid();
+        format!(
+            "launchctl bootout gui/{uid}/dev.apo.watch 2>/dev/null || true; launchctl bootstrap gui/{uid} {quoted}"
+        )
+    } else {
+        "systemctl --user daemon-reload && systemctl --user enable --now apo-watch.service && loginctl enable-linger \"$USER\"".to_string()
+    }
+}
+
+/// Start/reload the installed `apo watch` user service (`launchctl` on macOS, `systemctl --user` on Linux).
+/// Returns a concise status message on success, or an error with the failing command.
+pub fn start_watch_service(service_path: &Path) -> Result<String> {
+    if cfg!(target_os = "macos") {
+        let uid = current_euid();
+        let domain = format!("gui/{}", uid);
+        let label_target = format!("gui/{}/dev.apo.watch", uid);
+        // Best-effort unload any prior instance before bootstrapping the updated plist
+        let _ = Command::new("launchctl")
+            .args(["bootout", &label_target])
+            .status();
+        let out = Command::new("launchctl")
+            .args(["bootstrap", &domain])
+            .arg(service_path)
+            .output()
+            .context("invoke launchctl bootstrap")?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(anyhow!(
+                "launchctl bootstrap {} {} failed ({}): {}",
+                domain,
+                service_path.display(),
+                out.status,
+                stderr
+            ));
+        }
+        Ok(format!("started launchd agent ({})", label_target))
+    } else {
+        let reload = Command::new("systemctl")
+            .args(["--user", "daemon-reload"])
+            .output()
+            .context("invoke systemctl --user daemon-reload")?;
+        if !reload.status.success() {
+            let stderr = String::from_utf8_lossy(&reload.stderr).trim().to_string();
+            return Err(anyhow!(
+                "systemctl --user daemon-reload failed ({}): {}",
+                reload.status,
+                stderr
+            ));
+        }
+        let enable = Command::new("systemctl")
+            .args(["--user", "enable", "--now", "apo-watch.service"])
+            .output()
+            .context("invoke systemctl --user enable --now apo-watch.service")?;
+        if !enable.status.success() {
+            let stderr = String::from_utf8_lossy(&enable.stderr).trim().to_string();
+            return Err(anyhow!(
+                "systemctl --user enable --now apo-watch.service failed ({}): {}",
+                enable.status,
+                stderr
+            ));
+        }
+        Ok(
+            "started systemd user service (apo-watch.service); run `loginctl enable-linger \"$USER\"` so it stays running after SSH logout"
+                .to_string(),
+        )
+    }
+}
+
+#[cfg(unix)]
+fn current_euid() -> u32 {
+    unsafe { libc::geteuid() }
+}
+
+#[cfg(not(unix))]
+fn current_euid() -> u32 {
+    0
 }
 
 fn read_json_object_or_empty(path: &Path) -> Result<serde_json::Map<String, Value>> {

@@ -18,7 +18,9 @@ use apo::server::audit_mirror::validate_mirror_webhook_url_with_opts;
 use apo::server::control_client::{unix_control_request, unix_control_sse};
 use apo::server::start_server;
 use apo::watch::client::watch_ping;
-use apo::watch::install::{run_install, InstallOptions};
+use apo::watch::install::{
+    format_service_start_hint, run_install, start_watch_service, InstallOptions,
+};
 use apo::watch::notify::notifier_app_dir;
 use apo::watch::start_watch;
 use chrono::{Duration, Utc};
@@ -84,6 +86,8 @@ enum Commands {
         config_dir: Option<PathBuf>,
         #[arg(long)]
         skip_service: bool,
+        #[arg(long)]
+        no_start: bool,
         #[arg(long)]
         skip_hooks: bool,
         #[arg(long)]
@@ -415,6 +419,7 @@ async fn run_async(cmd: Commands) -> Result<()> {
             public_authority,
             config_dir,
             skip_service,
+            no_start,
             skip_hooks,
             skip_notifier,
             skip_doctor,
@@ -425,6 +430,7 @@ async fn run_async(cmd: Commands) -> Result<()> {
             public_authority,
             config_dir,
             skip_service,
+            no_start,
             skip_hooks,
             skip_notifier,
             skip_doctor,
@@ -763,6 +769,7 @@ async fn cmd_install(
     public_authority: Option<String>,
     config_dir: Option<PathBuf>,
     skip_service: bool,
+    no_start: bool,
     skip_hooks: bool,
     skip_notifier: bool,
     skip_doctor: bool,
@@ -805,9 +812,23 @@ async fn cmd_install(
     println!("  token:  {} (mode 0600)", summary.token_path.display());
     if let Some(ref p) = summary.service_path {
         println!("  service: {}", p.display());
+        if no_start {
+            println!("  start:   {}", format_service_start_hint(p));
+        } else {
+            match start_watch_service(p) {
+                Ok(msg) => println!("  service status: {}", msg),
+                Err(e) => {
+                    eprintln!("warning: could not start apo watch automatically: {}", e);
+                    println!("  start manually: {}", format_service_start_hint(p));
+                }
+            }
+        }
     }
     if let Some(ref p) = summary.claude_settings_path {
-        println!("  claude hooks+mcp: {}", p.display());
+        println!("  claude hooks:      {}", p.display());
+    }
+    if let Some(ref p) = summary.claude_mcp_path {
+        println!("  claude mcp:        {}", p.display());
     }
     if let Some(ref p) = summary.agy_hooks_path {
         println!("  antigravity hooks: {}", p.display());
@@ -918,15 +939,16 @@ async fn cmd_doctor(config: Option<PathBuf>, data_dir: Option<PathBuf>) -> Resul
         println!("  [WARN] host config not found at {}", cfg_path.display());
     }
 
-    // Check hook wiring files in HOME
+    // Check hook and MCP wiring files in HOME
     let user_home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .or_else(dirs::home_dir);
     if let Some(home) = user_home {
-        for (label, rel) in [
-            ("Claude settings", ".claude/settings.json"),
-            ("Antigravity hooks", ".gemini/config/hooks.json"),
-            ("Antigravity MCP config", ".gemini/config/mcp_config.json"),
+        for (label, rel, require_mcp_apo) in [
+            ("Claude settings", ".claude/settings.json", false),
+            ("Claude MCP config", ".claude.json", true),
+            ("Antigravity hooks", ".gemini/config/hooks.json", false),
+            ("Antigravity MCP config", ".gemini/config/mcp_config.json", true),
         ] {
             let p = home.join(rel);
             if p.exists() {
@@ -934,7 +956,22 @@ async fn cmd_doctor(config: Option<PathBuf>, data_dir: Option<PathBuf>) -> Resul
                     .ok()
                     .and_then(|s| serde_json::from_str::<Value>(&s).ok())
                 {
-                    Some(_) => println!("  [PASS] {} valid JSON: {}", label, p.display()),
+                    Some(v) => {
+                        if require_mcp_apo
+                            && !v
+                                .get("mcpServers")
+                                .and_then(|m| m.get("apo"))
+                                .is_some_and(|e| e.is_object())
+                        {
+                            println!(
+                                "  [WARN] {} valid JSON but missing mcpServers.apo: {}",
+                                label,
+                                p.display()
+                            );
+                        } else {
+                            println!("  [PASS] {} valid JSON: {}", label, p.display());
+                        }
+                    }
                     None => {
                         println!("  [FAIL] {} invalid JSON: {}", label, p.display());
                         failures += 1;

@@ -28,6 +28,8 @@ use tokio::sync::watch;
 const MAX_WATCH_SOCK_REQUEST_BYTES: u64 = 64 * 1024;
 const WATCH_SOCK_READ_TIMEOUT: Duration = Duration::from_millis(100);
 const MIN_HEALTHY_SSE_DURATION: Duration = Duration::from_secs(10);
+pub const DEFAULT_SSE_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+const SSE_HEADERS_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
 const MAX_SSE_DATA_BYTES: usize = 2 * 1024 * 1024;
 
@@ -40,6 +42,7 @@ struct WatchContext {
     seq_tx: watch::Sender<i64>,
     seq_rx: watch::Receiver<i64>,
     in_flight_upserts: Mutex<HashSet<(String, String)>>,
+    sse_idle_timeout: Duration,
 }
 
 struct InFlightGuard {
@@ -77,6 +80,14 @@ impl Drop for RunningWatch {
 
 /// Start `apo watch`: local NDJSON `watch.sock` + authenticated `/v1/host/events` SSE loop.
 pub async fn start_watch(config: HostConfig) -> Result<RunningWatch> {
+    start_watch_with_sse_idle_timeout(config, DEFAULT_SSE_IDLE_TIMEOUT).await
+}
+
+/// Start `apo watch` with an explicit SSE idle timeout (used in tests and custom profiles).
+pub async fn start_watch_with_sse_idle_timeout(
+    config: HostConfig,
+    sse_idle_timeout: Duration,
+) -> Result<RunningWatch> {
     let host_token = config.read_host_token()?;
     let state_path = config.state_db_path();
     let state = WatchState::open(&state_path)?;
@@ -97,6 +108,7 @@ pub async fn start_watch(config: HostConfig) -> Result<RunningWatch> {
         seq_tx,
         seq_rx,
         in_flight_upserts: Mutex::new(HashSet::new()),
+        sse_idle_timeout,
     });
 
     let sock_path = config.watch_socket_path();
@@ -519,7 +531,9 @@ async fn run_host_sse_once(ctx: &WatchContext) -> Result<SseRunOutcome> {
         req = req.header("last-event-id", last_seq.to_string());
     }
 
-    let resp = req.send().await?;
+    let resp = tokio::time::timeout(SSE_HEADERS_TIMEOUT, req.send())
+        .await
+        .map_err(|_| anyhow!("SSE response headers timeout"))??;
     if !resp.status().is_success() {
         anyhow::bail!("SSE status {}", resp.status());
     }
@@ -532,7 +546,17 @@ async fn run_host_sse_once(ctx: &WatchContext) -> Result<SseRunOutcome> {
     let mut data_bytes: usize = 0;
     let mut yielded_real_event = false;
 
-    while let Some(chunk) = stream.next().await {
+    loop {
+        let chunk = match tokio::time::timeout(ctx.sse_idle_timeout, stream.next()).await {
+            Ok(Some(c)) => c,
+            Ok(None) => break,
+            Err(_) => {
+                anyhow::bail!(
+                    "SSE idle timeout after {:?} (no frames or keepalives received)",
+                    ctx.sse_idle_timeout
+                );
+            }
+        };
         let bytes = chunk?;
         raw_buf.extend_from_slice(&bytes);
         if raw_buf.len() > MAX_SSE_LINE_BYTES && !raw_buf.contains(&b'\n') {

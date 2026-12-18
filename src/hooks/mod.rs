@@ -1,9 +1,11 @@
 pub mod antigravity;
 pub mod claude;
 
-use crate::watch::client::watch_rpc_sync;
+use crate::watch::client::{watch_rpc_sync, watch_rpc_sync_with_timeout};
+use crate::watch::worker::APO_PREFERRED_AGENT_ID_ENV;
 use serde_json::{json, Value};
 use std::path::Path;
+use std::time::Duration;
 
 pub const APO_TOOL_NAMES: &[&str] = &[
     "list_peers",
@@ -92,9 +94,14 @@ pub(crate) fn lazy_upsert(
     session_id: &str,
     cwd: Option<&str>,
     throttle_secs: i64,
+    read_timeout: Duration,
 ) -> Option<(String /* agent_id */, String /* session_secret */)> {
     let git_branch = detect_git_branch(cwd);
-    let resp = watch_rpc_sync(
+    let preferred_agent_id = std::env::var(APO_PREFERRED_AGENT_ID_ENV)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let resp = watch_rpc_sync_with_timeout(
         sock_path,
         &json!({
             "op": "upsert_session",
@@ -102,8 +109,10 @@ pub(crate) fn lazy_upsert(
             "session_id": session_id,
             "cwd": cwd,
             "git_branch": git_branch,
+            "preferred_agent_id": preferred_agent_id,
             "throttle_secs": throttle_secs,
         }),
+        read_timeout,
     )
     .ok()?;
 

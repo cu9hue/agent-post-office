@@ -52,6 +52,11 @@ impl Drop for FlockGuard {
 
 /// Try to wake a dedicated headless worker under an exclusive `flock`.
 /// Returns `Ok(true)` if the worker was launched, `Ok(false)` if another run already holds the lock.
+/// Environment variable set on spawned headless workers so runtime hooks register
+/// the worker's configured `agent_id` via `preferred_agent_id` instead of a derived ID.
+pub const APO_PREFERRED_AGENT_ID_ENV: &str = "APO_PREFERRED_AGENT_ID";
+
+/// Attempt a non-blocking `flock`-guarded wake of a configured headless worker.
 /// `on_exit` is invoked after the child exits and the `flock` has been released.
 pub fn try_wake_worker_with_hook<F>(worker: &HeadlessWorkerConfig, on_exit: F) -> Result<bool>
 where
@@ -76,6 +81,7 @@ where
     let cwd = expand_tilde(&worker.cwd);
     let mut child = Command::new(&worker.command[0])
         .args(&worker.command[1..])
+        .env(APO_PREFERRED_AGENT_ID_ENV, &worker.agent_id)
         .current_dir(&cwd)
         .spawn()
         .with_context(|| format!("spawn headless worker '{}'", worker.agent_id))?;

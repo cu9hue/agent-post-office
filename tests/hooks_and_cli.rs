@@ -227,6 +227,10 @@ async fn claude_and_antigravity_hook_contracts_live() {
         })
         .to_string(),
     );
+    assert_eq!(
+        claude_pre["hookSpecificOutput"]["permissionDecision"],
+        json!("allow")
+    );
     let claude_updated = &claude_pre["hookSpecificOutput"]["updatedInput"];
     let claude_agent_id = claude_updated["agent_id"].as_str().unwrap().to_string();
     let claude_secret = claude_updated["session_secret"]
@@ -492,6 +496,14 @@ fn cli_init_enroll_install_merge_idempotency_halt_resume_audit_verify_and_doctor
         .to_string();
     assert!(token.starts_with("apo_host_"));
 
+    // Seed a stale `mcpServers.apo` in `~/.claude/settings.json` to verify `apo install` migrates it out
+    std::fs::create_dir_all(fake_home.join(".claude")).unwrap();
+    std::fs::write(
+        fake_home.join(".claude/settings.json"),
+        r#"{"mcpServers":{"apo":{"command":"old-apo"}}}"#,
+    )
+    .unwrap();
+
     // 3. apo install (first run)
     let out = Command::new(bin)
         .env("HOME", &fake_home)
@@ -503,6 +515,7 @@ fn cli_init_enroll_install_merge_idempotency_halt_resume_audit_verify_and_doctor
             &token,
             "--config-dir",
             apo_home.to_str().unwrap(),
+            "--no-start",
             "--skip-doctor",
         ])
         .output()
@@ -511,6 +524,12 @@ fn cli_init_enroll_install_merge_idempotency_halt_resume_audit_verify_and_doctor
         out.status.success(),
         "apo install failed: {}",
         String::from_utf8_lossy(&out.stderr)
+    );
+    let install_stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        install_stdout.contains("start:"),
+        "apo install --no-start should print manual service start hint: {}",
+        install_stdout
     );
     let cfg_path = apo_home.join("config.toml");
     assert!(cfg_path.exists());
@@ -540,6 +559,7 @@ fn cli_init_enroll_install_merge_idempotency_halt_resume_audit_verify_and_doctor
             &token,
             "--config-dir",
             apo_home.to_str().unwrap(),
+            "--no-start",
             "--skip-doctor",
         ])
         .output()
@@ -556,7 +576,7 @@ fn cli_init_enroll_install_merge_idempotency_halt_resume_audit_verify_and_doctor
     assert_eq!(merged_cfg.headless_workers.len(), 1);
     assert_eq!(merged_cfg.headless_workers[0].agent_id, "gpu-worker-1");
 
-    // Verify Claude & Antigravity hook files have single-quoted `--config`, 0600 mode (Item 7),
+    // Verify Claude & Antigravity hook/MCP files have single-quoted `--config`, 0600 mode (Item 7),
     // and ZERO duplicates on reinstall, plus systemd_quote escaping (Item 16c)
     assert_eq!(
         apo::watch::install::systemd_quote("/opt/a%b/$HOME/apo"),
@@ -566,7 +586,7 @@ fn cli_init_enroll_install_merge_idempotency_halt_resume_audit_verify_and_doctor
     {
         use std::os::unix::fs::PermissionsExt;
         for p in [
-            fake_home.join(".claude/settings.json"),
+            fake_home.join(".claude.json"),
             fake_home.join(".gemini/config/hooks.json"),
             fake_home.join(".gemini/config/mcp_config.json"),
         ] {
@@ -580,21 +600,47 @@ fn cli_init_enroll_install_merge_idempotency_halt_resume_audit_verify_and_doctor
         }
     }
 
-    let claude_json: Value = serde_json::from_str(
+    let claude_settings: Value = serde_json::from_str(
         &std::fs::read_to_string(fake_home.join(".claude/settings.json")).unwrap(),
     )
     .unwrap();
-    assert!(claude_json["mcpServers"]["apo"].is_object());
-    let claude_pre_arr = claude_json["hooks"]["PreToolUse"].as_array().unwrap();
-    assert_eq!(claude_pre_arr.len(), 1, "reinstall must update hook in place, not duplicate");
+    assert!(
+        claude_settings.get("mcpServers").is_none(),
+        "stale mcpServers.apo must be removed from ~/.claude/settings.json"
+    );
+    let claude_pre_arr = claude_settings["hooks"]["PreToolUse"].as_array().unwrap();
+    assert_eq!(
+        claude_pre_arr.len(),
+        1,
+        "reinstall must update hook in place, not duplicate"
+    );
+    assert_eq!(
+        claude_pre_arr[0]["matcher"],
+        json!("mcp__apo__.*"),
+        "Claude PreToolUse hook matcher must target mcp__apo__.*"
+    );
     assert!(claude_pre_arr[0].to_string().contains("--config"));
+
+    let claude_mcp_json: Value = serde_json::from_str(
+        &std::fs::read_to_string(fake_home.join(".claude.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(claude_mcp_json["mcpServers"]["apo"]["type"], json!("stdio"));
+    assert!(claude_mcp_json["mcpServers"]["apo"]["command"].is_string());
 
     let agy_hooks: Value = serde_json::from_str(
         &std::fs::read_to_string(fake_home.join(".gemini/config/hooks.json")).unwrap(),
     )
     .unwrap();
+    assert_eq!(agy_hooks["SessionStart"][0]["timeoutMs"], json!(2500));
+    assert_eq!(agy_hooks["PreToolUse"][0]["timeoutMs"], json!(2500));
     let agy_stop_arr = agy_hooks["Stop"].as_array().unwrap();
-    assert_eq!(agy_stop_arr.len(), 1, "reinstall must update Antigravity hook in place");
+    assert_eq!(
+        agy_stop_arr.len(),
+        1,
+        "reinstall must update Antigravity hook in place"
+    );
+    assert_eq!(agy_stop_arr[0]["timeoutMs"], json!(500));
     assert!(agy_stop_arr[0]["command"]
         .as_str()
         .unwrap()
@@ -699,4 +745,269 @@ fn cli_init_enroll_install_merge_idempotency_halt_resume_audit_verify_and_doctor
         );
         assert!(String::from_utf8_lossy(&doc_fail.stdout).contains("[FAIL]"));
     }
+}
+
+#[test]
+fn cold_upsert_succeeds_above_100ms_while_stop_stays_fast() {
+    use std::io::{BufRead, BufReader};
+
+    let tmp = TempDir::new().unwrap();
+    let slow_sock = tmp.path().join("slow-watch.sock");
+    let listener = UnixListener::bind(&slow_sock).unwrap();
+
+    // Mock watch.sock that takes 250ms to reply to a cold upsert (simulating cold remote TLS)
+    let srv = std::thread::spawn(move || {
+        for stream in listener.incoming().take(1).flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            std::thread::sleep(Duration::from_millis(250));
+            let mut writer = stream;
+            let reply = json!({
+                "ok": true,
+                "agent_id": "cold-agent-1",
+                "session_secret": "apo_sess_cold_123",
+                "cached": false,
+            });
+            let _ = writer.write_all(format!("{}\n", reply).as_bytes());
+            let _ = writer.flush();
+        }
+    });
+
+    let out = handle_claude_hook(
+        &slow_sock,
+        Some("PreToolUse"),
+        &json!({
+            "session_id": "cold-sess-1",
+            "tool_name": "mcp__apo__check_inbox",
+            "tool_input": {}
+        })
+        .to_string(),
+    );
+    srv.join().unwrap();
+
+    assert_eq!(
+        out["hookSpecificOutput"]["permissionDecision"],
+        json!("allow")
+    );
+    assert_eq!(
+        out["hookSpecificOutput"]["updatedInput"]["agent_id"],
+        json!("cold-agent-1")
+    );
+    assert_eq!(
+        out["hookSpecificOutput"]["updatedInput"]["session_secret"],
+        json!("apo_sess_cold_123")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn headless_worker_env_registers_configured_agent_id() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("apo.db");
+    let ctrl_sock = tmp.path().join("control.sock");
+    let watch_sock = tmp.path().join("watch.sock");
+    let watch_db = tmp.path().join("watch-state.db");
+    let host_token_file = tmp.path().join("host.token");
+    let marker_file = tmp.path().join("worker-out.json");
+    let lock_file = tmp.path().join("worker.lock");
+
+    let kp = KeyPair::generate();
+    let ctrl_token = generate_token("apo_ctrl");
+    let hub_cfg = HubConfig {
+        owner: "alice".into(),
+        public_authority: "post.alice.ts.net".into(),
+        bind: "127.0.0.1:0".into(),
+        ui_bind: None,
+        contacts_path: None,
+        db_path: db_path.to_string_lossy().into(),
+        control_socket: ctrl_sock.to_string_lossy().into(),
+        key_path: tmp.path().join("key.json").to_string_lossy().into(),
+        extra_key_paths: Vec::new(),
+        control_token_hash: sha256_hex(ctrl_token.as_bytes()),
+        checkpoint_path: tmp.path().join("cp.jsonl").to_string_lossy().into(),
+        lease_ttl_secs: 300,
+        default_msg_ttl_secs: 3600,
+        max_hop_count: 3,
+        max_turn_count: 30,
+        max_mailbox_queue_depth: 100,
+        rate_limit_per_min: 60,
+        breaker_threshold: 3,
+        breaker_open_secs: 30,
+        outbox_backoff_base_ms: 1000,
+        outbox_max_attempts: 10,
+        trusted_proxy_ips: Vec::new(),
+        trust_loopback_tailscale_proxy: false,
+        notifications: Default::default(),
+        discovery: Default::default(),
+        audit: Default::default(),
+        control_cors: Default::default(),
+    };
+
+    let db = Database::open(&db_path).unwrap();
+    let (_host, host_token) = db
+        .enroll_host_sync("gpu-box", Tier::UntrustedDev, None, "alice")
+        .unwrap();
+    std::fs::write(&host_token_file, &host_token).unwrap();
+
+    let _server = start_server(hub_cfg, db.clone(), kp).await.unwrap();
+    let host_cfg = HostConfig {
+        hub: HubEndpointConfig {
+            url: format!("http://{}", _server.http_addr),
+            public_authority: "post.alice.ts.net".into(),
+            host_token_file: host_token_file.to_string_lossy().into(),
+            watch_socket: watch_sock.to_string_lossy().into(),
+            state_db: watch_db.to_string_lossy().into(),
+        },
+        notifications: NotificationsConfig {
+            backend: "none".into(),
+            webhook_url: String::new(),
+            allow_private_webhook_ips: false,
+        },
+        headless_workers: Vec::new(),
+    };
+    let _watch = start_watch(host_cfg).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let bin = env!("CARGO_BIN_EXE_apo");
+    let script = format!(
+        "printf '%s' '{{\"session_id\":\"worker-sess-1\",\"tool_name\":\"mcp__apo__check_inbox\",\"tool_input\":{{}}}}' | \"{bin}\" hook claude PreToolUse --watch-socket \"{sock}\" > \"{out}\"",
+        bin = bin,
+        sock = watch_sock.display(),
+        out = marker_file.display()
+    );
+    let worker_cfg = HeadlessWorkerConfig {
+        agent_id: "gpu-worker-alpha".into(),
+        command: vec!["/bin/sh".into(), "-c".into(), script],
+        cwd: tmp.path().to_string_lossy().into(),
+        debounce_ms: 50,
+        lock_path: lock_file.to_string_lossy().into(),
+    };
+
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let woken = apo::watch::worker::try_wake_worker_with_hook(&worker_cfg, move || {
+        let _ = done_tx.send(());
+    })
+    .unwrap();
+    assert!(woken);
+    tokio::time::timeout(Duration::from_secs(5), done_rx)
+        .await
+        .expect("worker should exit promptly")
+        .unwrap();
+
+    let hook_out: Value =
+        serde_json::from_str(&std::fs::read_to_string(&marker_file).unwrap()).unwrap();
+    assert_eq!(
+        hook_out["hookSpecificOutput"]["updatedInput"]["agent_id"],
+        json!("gpu-worker-alpha")
+    );
+    assert!(hook_out["hookSpecificOutput"]["updatedInput"]["session_secret"]
+        .as_str()
+        .unwrap()
+        .starts_with("apo_sess_"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn watch_sse_idle_timeout_reconnects_after_stalled_stream() {
+    use axum::response::sse::{Event, Sse};
+    use axum::{routing::get, Json, Router};
+    use std::convert::Infallible;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_sse = attempts.clone();
+
+    let app = Router::new()
+        .route(
+            "/v1/host/inbox-summary",
+            get(|| async {
+                Json(json!({
+                    "current_event_seq": 0,
+                    "agents": []
+                }))
+            }),
+        )
+        .route(
+            "/v1/host/events",
+            get(move || {
+                let n = attempts_sse.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    use futures_util::stream::{self, StreamExt};
+                    let items: Vec<Result<Event, Infallible>> = if n == 0 {
+                        // First connection: send nothing and stall indefinitely (simulating laptop sleep)
+                        Vec::new()
+                    } else {
+                        let ev = apo::db::models::StreamEvent {
+                            event_seq: 1,
+                            ts: "2026-01-01T00:00:00Z".into(),
+                            event_type: "message.deliverable".into(),
+                            target_host_id: Some("h1".into()),
+                            target_agent_id: Some("agent-after-sleep".into()),
+                            payload_json: json!({"unread_count": 1}).to_string(),
+                        };
+                        vec![Ok(Event::default()
+                            .id("1")
+                            .event("message.deliverable")
+                            .data(serde_json::to_string(&ev).unwrap()))]
+                    };
+                    Sse::new(stream::iter(items).chain(stream::pending()))
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let host_token_file = tmp.path().join("host.token");
+    let watch_sock = tmp.path().join("watch.sock");
+    let watch_db = tmp.path().join("watch-state.db");
+    std::fs::write(&host_token_file, "apo_host_test_token").unwrap();
+
+    let host_cfg = HostConfig {
+        hub: HubEndpointConfig {
+            url: format!("http://{}", addr),
+            public_authority: "post.alice.ts.net".into(),
+            host_token_file: host_token_file.to_string_lossy().into(),
+            watch_socket: watch_sock.to_string_lossy().into(),
+            state_db: watch_db.to_string_lossy().into(),
+        },
+        notifications: NotificationsConfig {
+            backend: "none".into(),
+            webhook_url: String::new(),
+            allow_private_webhook_ips: false,
+        },
+        headless_workers: Vec::new(),
+    };
+
+    let _watch = apo::watch::start_watch_with_sse_idle_timeout(
+        host_cfg,
+        Duration::from_millis(250),
+    )
+    .await
+    .unwrap();
+
+    // Poll until watch drops stalled connection #1, reconnects on #2, and advances event_seq to 1
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut synced = false;
+    while Instant::now() < deadline {
+        if let Ok(true) = watch_sync_barrier(&watch_sock, 1) {
+            synced = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    server_task.abort();
+
+    assert!(
+        synced,
+        "watch must detect stalled SSE stream via idle timeout and reconnect to receive seq 1"
+    );
+    assert!(
+        attempts.load(Ordering::SeqCst) >= 2,
+        "expected >=2 SSE connection attempts after idle timeout"
+    );
 }

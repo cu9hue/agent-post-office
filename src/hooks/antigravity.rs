@@ -2,6 +2,7 @@ use crate::hooks::{
     format_static_unread_notice, is_direct_apo_tool, is_lazy_apo_call, lazy_upsert,
     query_check_and_latch,
 };
+use crate::watch::client::{WATCH_COLD_UPSERT_TIMEOUT, WATCH_IO_TIMEOUT};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -39,7 +40,16 @@ pub fn handle_antigravity_hook(
     match event {
         "SessionStart" => {
             // Item 13: throttle_secs=1 allows stale cached credentials to refresh asynchronously.
-            if lazy_upsert(sock_path, "antigravity", conv_id, cwd, 1).is_none() {
+            if lazy_upsert(
+                sock_path,
+                "antigravity",
+                conv_id,
+                cwd,
+                1,
+                WATCH_COLD_UPSERT_TIMEOUT,
+            )
+            .is_none()
+            {
                 return json!({});
             }
             let Some((unread, _)) =
@@ -85,9 +95,14 @@ pub fn handle_antigravity_hook(
                 return json!({});
             }
 
-            let Some((agent_id, session_secret)) =
-                lazy_upsert(sock_path, "antigravity", conv_id, cwd, 30)
-            else {
+            let Some((agent_id, session_secret)) = lazy_upsert(
+                sock_path,
+                "antigravity",
+                conv_id,
+                cwd,
+                30,
+                WATCH_COLD_UPSERT_TIMEOUT,
+            ) else {
                 return json!({});
             };
 
@@ -148,8 +163,15 @@ pub fn handle_antigravity_hook(
                 return json!({});
             }
 
-            // Refresh git_branch & last_seen_at throttled to >=30s (non-blocking when cached)
-            let _ = lazy_upsert(sock_path, "antigravity", conv_id, cwd, 30);
+            // Refresh git_branch & last_seen_at throttled to >=30s (strictly 100ms fail-open on Stop)
+            let _ = lazy_upsert(
+                sock_path,
+                "antigravity",
+                conv_id,
+                cwd,
+                30,
+                WATCH_IO_TIMEOUT,
+            );
 
             let Some((unread, should_nudge)) =
                 query_check_and_latch(sock_path, "antigravity", conv_id, true)
