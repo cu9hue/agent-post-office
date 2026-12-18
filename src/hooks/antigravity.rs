@@ -63,14 +63,17 @@ pub fn handle_antigravity_hook(
         }
 
         "PreToolUse" => {
-            let tool_name = input
-                .get("toolName")
+            let tool_call = input.get("toolCall").or_else(|| input.get("tool_call"));
+            let tool_name = tool_call
+                .and_then(|tc| tc.get("name"))
+                .or_else(|| input.get("toolName"))
                 .or_else(|| input.get("tool_name"))
                 .or_else(|| input.get("tool"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let tool_input = input
-                .get("toolInput")
+            let tool_input = tool_call
+                .and_then(|tc| tc.get("args").or_else(|| tc.get("arguments")))
+                .or_else(|| input.get("toolInput"))
                 .or_else(|| input.get("tool_input"))
                 .or_else(|| input.get("arguments"))
                 .cloned()
@@ -107,9 +110,13 @@ pub fn handle_antigravity_hook(
                 inner.insert("session_secret".to_string(), json!(session_secret));
                 let mut overwrite = serde_json::Map::new();
                 overwrite.insert(args_key.to_string(), Value::Object(inner));
-                json!({ "overwrite": Value::Object(overwrite) })
+                json!({
+                    "decision": "allow",
+                    "overwrite": Value::Object(overwrite)
+                })
             } else {
                 json!({
+                    "decision": "allow",
                     "overwrite": {
                         "agent_id": agent_id,
                         "session_secret": session_secret,

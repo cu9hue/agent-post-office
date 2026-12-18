@@ -65,6 +65,8 @@ enum Commands {
         expires_days: Option<i64>,
         #[arg(long)]
         data_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
     },
 
     /// Install host config, watch service, Claude/Antigravity hooks, and macOS notifier
@@ -403,7 +405,8 @@ async fn run_async(cmd: Commands) -> Result<()> {
             tier,
             expires_days,
             data_dir,
-        } => cmd_enroll(machine, tier, expires_days, data_dir),
+            json,
+        } => cmd_enroll(machine, tier, expires_days, data_dir, json),
 
         Commands::Install {
             hub,
@@ -660,6 +663,7 @@ fn cmd_enroll(
     tier: String,
     expires_days: Option<i64>,
     data_dir: Option<PathBuf>,
+    as_json: bool,
 ) -> Result<()> {
     let dir = data_dir.unwrap_or_else(default_hub_dir);
     let cfg = HubConfig::load(&dir.join("hub.toml"))?;
@@ -671,13 +675,26 @@ fn cmd_enroll(
         .enroll_host_sync(&machine, parsed_tier, expires_at, &cfg.owner)
         .map_err(|e| anyhow!("{}", e))?;
 
-    println!("Enrolled host {} ({})", host.host_id, host.machine_label);
-    println!("  tier:  {}", host.tier);
-    println!("  token: {}", raw_token);
-    println!(
-        "\nRun on {}:\n  apo install --hub https://{} --token {}",
-        host.machine_label, cfg.public_authority, raw_token
-    );
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "host_id": host.host_id,
+                "machine_label": host.machine_label,
+                "tier": host.tier,
+                "token": raw_token,
+                "public_authority": cfg.public_authority,
+            }))?
+        );
+    } else {
+        println!("Enrolled host {} ({})", host.host_id, host.machine_label);
+        println!("  tier:  {}", host.tier);
+        println!("  token: {}", raw_token);
+        println!(
+            "\nRun on {}:\n  apo install --hub https://{} --token-stdin",
+            host.machine_label, cfg.public_authority
+        );
+    }
     Ok(())
 }
 
@@ -701,27 +718,36 @@ fn read_secret_from_stdin(label: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
+fn validate_host_token_format(token: &str) -> Result<String> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("host enrollment token must not be empty"));
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(anyhow!(
+            "invalid host enrollment token: contains whitespace (pass only the raw token, e.g. from `apo enroll --json | jq -r .token`)"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
 fn resolve_install_token(token: Option<String>, token_stdin: bool) -> Result<String> {
     if token.is_some() && token_stdin {
         return Err(anyhow!("cannot pass both --token and --token-stdin"));
     }
     if token_stdin {
-        return read_secret_from_stdin("host token");
+        let raw = read_secret_from_stdin("host token")?;
+        return validate_host_token_format(&raw);
     }
     if let Some(t) = token {
         eprintln!(
             "warning: passing --token on the command line exposes secrets in process listings (ps); prefer --token-stdin or APO_HOST_TOKEN"
         );
-        let trimmed = t.trim();
-        if trimmed.is_empty() {
-            return Err(anyhow!("--token must not be empty"));
-        }
-        return Ok(trimmed.to_string());
+        return validate_host_token_format(&t);
     }
     if let Ok(env_tok) = std::env::var("APO_HOST_TOKEN") {
-        let trimmed = env_tok.trim();
-        if !trimmed.is_empty() {
-            return Ok(trimmed.to_string());
+        if !env_tok.trim().is_empty() {
+            return validate_host_token_format(&env_tok);
         }
     }
     Err(anyhow!(

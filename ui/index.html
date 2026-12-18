@@ -3,12 +3,9 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <!-- Production HTTP servers serving this UI bundle MUST also send HTTP header:
+    <!-- Strict CSP meta tag is injected at build time by vite.config.ts so Vite dev HMR/React Refresh works cleanly.
+         Production HTTP servers serving this UI bundle MUST also send HTTP header:
          Content-Security-Policy: frame-ancestors 'none' (and X-Frame-Options: DENY) -->
-    <meta
-      http-equiv="Content-Security-Policy"
-      content="default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; connect-src 'self' http://127.0.0.1:* http://localhost:* http://[::1]:*"
-    />
     <title>APO Control Plane</title>
   </head>
   <body>

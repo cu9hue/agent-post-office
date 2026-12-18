@@ -237,17 +237,22 @@ async fn claude_and_antigravity_hook_contracts_live() {
     assert!(!claude_agent_id.is_empty());
     assert!(claude_secret.starts_with("apo_sess_"));
 
-    // --- 2. Antigravity PreToolUse (direct overwrite + shallow call_mcp_tool Arguments replace) ---
+    // --- 2. Antigravity PreToolUse (real nested toolCall.{name,args} + legacy top-level fallback) ---
     let agy_direct = handle_antigravity_hook(
         &watch_sock,
         Some("PreToolUse"),
         &json!({
             "conversationId": "agy-conv-1",
-            "toolName": "check_inbox",
-            "toolInput": {}
+            "hookEventName": "PreToolUse",
+            "toolCall": {
+                "id": "toolu_01",
+                "name": "check_inbox",
+                "args": {}
+            }
         })
         .to_string(),
     );
+    assert_eq!(agy_direct["decision"], json!("allow"));
     let agy_agent_id = agy_direct["overwrite"]["agent_id"]
         .as_str()
         .unwrap()
@@ -263,15 +268,20 @@ async fn claude_and_antigravity_hook_contracts_live() {
         Some("PreToolUse"),
         &json!({
             "conversationId": "agy-conv-1",
-            "toolName": "call_mcp_tool",
-            "toolInput": {
-                "ServerName": "apo",
-                "ToolName": "send_message",
-                "Arguments": { "to": "peer-1", "body": "hello" }
+            "hookEventName": "PreToolUse",
+            "toolCall": {
+                "id": "toolu_02",
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": "apo",
+                    "ToolName": "send_message",
+                    "Arguments": { "to": "peer-1", "body": "hello" }
+                }
             }
         })
         .to_string(),
     );
+    assert_eq!(agy_lazy["decision"], json!("allow"));
     assert_eq!(agy_lazy["overwrite"]["Arguments"]["to"], json!("peer-1"));
     assert_eq!(agy_lazy["overwrite"]["Arguments"]["body"], json!("hello"));
     assert_eq!(
