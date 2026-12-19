@@ -452,6 +452,77 @@ end run' -- "$TITLE" "$MSG"
     Ok(app_dir)
 }
 
+/// Render a hardened Linux `systemd` service unit for `apo serve` under a dedicated OS user
+/// (default `_apo`) so co-located agents cannot read `control.token` or connect to `control.sock`.
+pub fn render_hub_systemd_unit(
+    apo_bin: &str,
+    data_dir: &Path,
+    service_user: &str,
+) -> Result<String> {
+    validate_no_newlines("apo_bin", apo_bin)?;
+    let dir_str = data_dir.to_string_lossy();
+    validate_no_newlines("data_dir", &dir_str)?;
+    let user = service_user.trim();
+    if user.is_empty()
+        || !user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return Err(anyhow!(
+            "invalid systemd service user '{}': must match ^[a-zA-Z0-9._-]+$",
+            service_user
+        ));
+    }
+
+    let q_bin = systemd_quote(apo_bin);
+    let q_dir = systemd_quote(&dir_str);
+    let protect_home = if dir_str.starts_with("/home/") || dir_str.starts_with("/Users/") {
+        "false"
+    } else {
+        "true"
+    };
+
+    Ok(format!(
+        r#"[Unit]
+Description=Agent Post Office Hub (apo serve)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={user}
+Group={user}
+ExecStart={q_bin} serve --data-dir {q_dir}
+Restart=always
+RestartSec=2
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome={protect_home}
+ReadWritePaths={q_dir}
+
+[Install]
+WantedBy=multi-user.target
+"#
+    ))
+}
+
+/// Write the rendered `apo-hub.service` unit file to `out_path`.
+pub fn write_hub_systemd_unit(
+    apo_bin: &str,
+    data_dir: &Path,
+    service_user: &str,
+    out_path: &Path,
+) -> Result<PathBuf> {
+    let unit = render_hub_systemd_unit(apo_bin, data_dir, service_user)?;
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(out_path, unit)?;
+    Ok(out_path.to_path_buf())
+}
+
 /// Format the manual service activation command(s) for the current OS.
 pub fn format_service_start_hint(service_path: &Path) -> String {
     let quoted = shell_single_quote(&service_path.to_string_lossy());

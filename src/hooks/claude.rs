@@ -1,6 +1,6 @@
 use crate::hooks::{
     format_static_unread_notice, is_direct_apo_tool, is_lazy_apo_call, lazy_upsert,
-    query_check_and_latch,
+    query_check_and_latch, resolve_hook_session_identity,
 };
 use crate::watch::client::{WATCH_COLD_UPSERT_TIMEOUT, WATCH_IO_TIMEOUT};
 use serde_json::{json, Value};
@@ -30,15 +30,18 @@ pub fn handle_claude_hook(
     };
 
     let cwd = input.get("cwd").and_then(|v| v.as_str());
+    let (eff_runtime, eff_sess_id, preferred_override) =
+        resolve_hook_session_identity("claude", session_id);
 
     match event {
         "SessionStart" => {
             // Item 13: throttle_secs=1 allows stale cached credentials to refresh asynchronously.
             if lazy_upsert(
                 sock_path,
-                "claude",
-                session_id,
+                &eff_runtime,
+                &eff_sess_id,
                 cwd,
+                preferred_override.as_deref(),
                 1,
                 WATCH_COLD_UPSERT_TIMEOUT,
             )
@@ -46,7 +49,8 @@ pub fn handle_claude_hook(
             {
                 return json!({});
             }
-            let Some((unread, _)) = query_check_and_latch(sock_path, "claude", session_id, false)
+            let Some((unread, _)) =
+                query_check_and_latch(sock_path, &eff_runtime, &eff_sess_id, false)
             else {
                 return json!({});
             };
@@ -77,9 +81,10 @@ pub fn handle_claude_hook(
 
             let Some((agent_id, session_secret)) = lazy_upsert(
                 sock_path,
-                "claude",
-                session_id,
+                &eff_runtime,
+                &eff_sess_id,
                 cwd,
+                preferred_override.as_deref(),
                 30,
                 WATCH_COLD_UPSERT_TIMEOUT,
             ) else {
@@ -136,10 +141,18 @@ pub fn handle_claude_hook(
             }
 
             // Refresh git_branch & last_seen_at throttled to >=30s (strictly 100ms fail-open on Stop)
-            let _ = lazy_upsert(sock_path, "claude", session_id, cwd, 30, WATCH_IO_TIMEOUT);
+            let _ = lazy_upsert(
+                sock_path,
+                &eff_runtime,
+                &eff_sess_id,
+                cwd,
+                preferred_override.as_deref(),
+                30,
+                WATCH_IO_TIMEOUT,
+            );
 
             let Some((unread, should_nudge)) =
-                query_check_and_latch(sock_path, "claude", session_id, true)
+                query_check_and_latch(sock_path, &eff_runtime, &eff_sess_id, true)
             else {
                 return json!({});
             };

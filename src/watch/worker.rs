@@ -52,9 +52,19 @@ impl Drop for FlockGuard {
 
 /// Try to wake a dedicated headless worker under an exclusive `flock`.
 /// Returns `Ok(true)` if the worker was launched, `Ok(false)` if another run already holds the lock.
-/// Environment variable set on spawned headless workers so runtime hooks register
-/// the worker's configured `agent_id` via `preferred_agent_id` instead of a derived ID.
+/// Environment variable set on spawned headless workers (and optionally by users) to request
+/// a stable `preferred_agent_id` instead of a derived ID.
 pub const APO_PREFERRED_AGENT_ID_ENV: &str = "APO_PREFERRED_AGENT_ID";
+
+/// Environment variable set exclusively on spawned `[[headless_workers]]` children so runtime
+/// hooks map onto the stable `("headless", "headless:<agent_id>")` session row across wakes
+/// and heartbeats without colliding with anti-squatting checks.
+pub const APO_HEADLESS_WORKER_ID_ENV: &str = "APO_HEADLESS_WORKER_ID";
+
+/// Stable `runtime_sess_id` key shared by `apo watch` heartbeats and woken headless workers.
+pub fn headless_session_id(agent_id: &str) -> String {
+    format!("headless:{}", agent_id)
+}
 
 /// Attempt a non-blocking `flock`-guarded wake of a configured headless worker.
 /// `on_exit` is invoked after the child exits and the `flock` has been released.
@@ -81,6 +91,7 @@ where
     let cwd = expand_tilde(&worker.cwd);
     let mut child = Command::new(&worker.command[0])
         .args(&worker.command[1..])
+        .env(APO_HEADLESS_WORKER_ID_ENV, &worker.agent_id)
         .env(APO_PREFERRED_AGENT_ID_ENV, &worker.agent_id)
         .current_dir(&cwd)
         .spawn()

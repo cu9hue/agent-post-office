@@ -162,6 +162,7 @@ async fn claude_and_antigravity_hook_contracts_live() {
         checkpoint_path: tmp.path().join("cp.jsonl").to_string_lossy().into(),
         lease_ttl_secs: 300,
         default_msg_ttl_secs: 3600,
+        peer_active_window_mins: 120,
         max_hop_count: 3,
         max_turn_count: 30,
         max_mailbox_queue_depth: 100,
@@ -827,6 +828,7 @@ async fn headless_worker_env_registers_configured_agent_id() {
         checkpoint_path: tmp.path().join("cp.jsonl").to_string_lossy().into(),
         lease_ttl_secs: 300,
         default_msg_ttl_secs: 3600,
+        peer_active_window_mins: 120,
         max_hop_count: 3,
         max_turn_count: 30,
         max_mailbox_queue_depth: 100,
@@ -1009,5 +1011,560 @@ async fn watch_sse_idle_timeout_reconnects_after_stalled_stream() {
     assert!(
         attempts.load(Ordering::SeqCst) >= 2,
         "expected >=2 SSE connection attempts after idle timeout"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn headless_worker_startup_heartbeat_and_repeat_wake_reuse() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("apo.db");
+    let ctrl_sock = tmp.path().join("control.sock");
+    let watch_sock = tmp.path().join("watch.sock");
+    let watch_db = tmp.path().join("watch-state.db");
+    let host_token_file = tmp.path().join("host.token");
+    let lock_file = tmp.path().join("worker.lock");
+    let repo_dir = tmp.path().join("gpu-service");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    let kp = KeyPair::generate();
+    let ctrl_token = generate_token("apo_ctrl");
+    let hub_cfg = HubConfig {
+        owner: "alice".into(),
+        public_authority: "post.alice.ts.net".into(),
+        bind: "127.0.0.1:0".into(),
+        ui_bind: None,
+        contacts_path: None,
+        db_path: db_path.to_string_lossy().into(),
+        control_socket: ctrl_sock.to_string_lossy().into(),
+        key_path: tmp.path().join("key.json").to_string_lossy().into(),
+        extra_key_paths: Vec::new(),
+        control_token_hash: sha256_hex(ctrl_token.as_bytes()),
+        checkpoint_path: tmp.path().join("cp.jsonl").to_string_lossy().into(),
+        lease_ttl_secs: 300,
+        default_msg_ttl_secs: 3600,
+        peer_active_window_mins: 120,
+        max_hop_count: 3,
+        max_turn_count: 30,
+        max_mailbox_queue_depth: 100,
+        rate_limit_per_min: 60,
+        breaker_threshold: 3,
+        breaker_open_secs: 30,
+        outbox_backoff_base_ms: 1000,
+        outbox_max_attempts: 10,
+        trusted_proxy_ips: Vec::new(),
+        trust_loopback_tailscale_proxy: false,
+        notifications: Default::default(),
+        discovery: Default::default(),
+        audit: Default::default(),
+        control_cors: Default::default(),
+    };
+
+    let db = Database::open(&db_path).unwrap();
+    let (_host, host_token) = db
+        .enroll_host_sync("gpu-box", Tier::UntrustedDev, None, "alice")
+        .unwrap();
+    std::fs::write(&host_token_file, &host_token).unwrap();
+
+    let _server = start_server(hub_cfg, db.clone(), kp).await.unwrap();
+    let worker_cfg = HeadlessWorkerConfig {
+        agent_id: "gpu-worker-hb".into(),
+        command: vec!["/bin/true".into()],
+        cwd: repo_dir.to_string_lossy().into(),
+        debounce_ms: 50,
+        lock_path: lock_file.to_string_lossy().into(),
+    };
+    let host_cfg = HostConfig {
+        hub: HubEndpointConfig {
+            url: format!("http://{}", _server.http_addr),
+            public_authority: "post.alice.ts.net".into(),
+            host_token_file: host_token_file.to_string_lossy().into(),
+            watch_socket: watch_sock.to_string_lossy().into(),
+            state_db: watch_db.to_string_lossy().into(),
+        },
+        notifications: NotificationsConfig {
+            backend: "none".into(),
+            webhook_url: String::new(),
+            allow_private_webhook_ips: false,
+        },
+        headless_workers: vec![worker_cfg.clone()],
+    };
+    let _watch = start_watch(host_cfg).await.unwrap();
+
+    // 1. Sleeping headless worker MUST auto-register via startup heartbeat and appear in list_peers
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut found = false;
+    while Instant::now() < deadline {
+        let peers = db
+            .list_active_peers("alice".into(), Tier::UntrustedDev, 120)
+            .await
+            .unwrap();
+        if peers
+            .iter()
+            .any(|p| p.agent_id == "gpu-worker-hb" && p.runtime == "headless")
+        {
+            found = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        found,
+        "sleeping headless worker must be discoverable in list_peers after apo watch startup"
+    );
+
+    // 2. Wake #1 and Wake #2 with DIFFERENT Claude session UUIDs MUST both reuse `gpu-worker-hb` (zero 409 Conflict)
+    let bin = env!("CARGO_BIN_EXE_apo");
+    let mut secrets = Vec::new();
+    for wake_sess in ["claude-wake-uuid-1", "claude-wake-uuid-2"] {
+        let out_file = tmp.path().join(format!("{}.json", wake_sess));
+        let script = format!(
+            "printf '%s' '{{\"session_id\":\"{sess}\",\"tool_name\":\"mcp__apo__check_inbox\",\"tool_input\":{{}}}}' | \"{bin}\" hook claude PreToolUse --watch-socket \"{sock}\" > \"{out}\"",
+            sess = wake_sess,
+            bin = bin,
+            sock = watch_sock.display(),
+            out = out_file.display()
+        );
+        let run_cfg = HeadlessWorkerConfig {
+            command: vec!["/bin/sh".into(), "-c".into(), script],
+            ..worker_cfg.clone()
+        };
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        assert!(apo::watch::worker::try_wake_worker_with_hook(&run_cfg, move || {
+            let _ = done_tx.send(());
+        })
+        .unwrap());
+        tokio::time::timeout(Duration::from_secs(5), done_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let hook_out: Value =
+            serde_json::from_str(&std::fs::read_to_string(&out_file).unwrap()).unwrap();
+        assert_eq!(
+            hook_out["hookSpecificOutput"]["updatedInput"]["agent_id"],
+            json!("gpu-worker-hb")
+        );
+        let secret = hook_out["hookSpecificOutput"]["updatedInput"]["session_secret"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(secret.starts_with("apo_sess_"));
+        secrets.push(secret);
+    }
+    assert_eq!(
+        secrets[0], secrets[1],
+        "repeat headless wakes should hit the cached headless session cleanly"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn readable_repo_agent_ids_dot_apo_agent_pinning_and_conflict_fallback() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("apo.db");
+    let ctrl_sock = tmp.path().join("control.sock");
+    let watch_sock = tmp.path().join("watch.sock");
+    let watch_db = tmp.path().join("watch-state.db");
+    let host_token_file = tmp.path().join("host.token");
+
+    let kp = KeyPair::generate();
+    let ctrl_token = generate_token("apo_ctrl");
+    let hub_cfg = HubConfig {
+        owner: "alice".into(),
+        public_authority: "post.alice.ts.net".into(),
+        bind: "127.0.0.1:0".into(),
+        ui_bind: None,
+        contacts_path: None,
+        db_path: db_path.to_string_lossy().into(),
+        control_socket: ctrl_sock.to_string_lossy().into(),
+        key_path: tmp.path().join("key.json").to_string_lossy().into(),
+        extra_key_paths: Vec::new(),
+        control_token_hash: sha256_hex(ctrl_token.as_bytes()),
+        checkpoint_path: tmp.path().join("cp.jsonl").to_string_lossy().into(),
+        lease_ttl_secs: 300,
+        default_msg_ttl_secs: 3600,
+        peer_active_window_mins: 120,
+        max_hop_count: 3,
+        max_turn_count: 30,
+        max_mailbox_queue_depth: 100,
+        rate_limit_per_min: 60,
+        breaker_threshold: 3,
+        breaker_open_secs: 30,
+        outbox_backoff_base_ms: 1000,
+        outbox_max_attempts: 10,
+        trusted_proxy_ips: Vec::new(),
+        trust_loopback_tailscale_proxy: false,
+        notifications: Default::default(),
+        discovery: Default::default(),
+        audit: Default::default(),
+        control_cors: Default::default(),
+    };
+
+    let db = Database::open(&db_path).unwrap();
+    let (_host, host_token) = db
+        .enroll_host_sync("mbp", Tier::UntrustedDev, None, "alice")
+        .unwrap();
+    std::fs::write(&host_token_file, &host_token).unwrap();
+
+    let _server = start_server(hub_cfg, db.clone(), kp).await.unwrap();
+    let host_cfg = HostConfig {
+        hub: HubEndpointConfig {
+            url: format!("http://{}", _server.http_addr),
+            public_authority: "post.alice.ts.net".into(),
+            host_token_file: host_token_file.to_string_lossy().into(),
+            watch_socket: watch_sock.to_string_lossy().into(),
+            state_db: watch_db.to_string_lossy().into(),
+        },
+        notifications: NotificationsConfig {
+            backend: "none".into(),
+            webhook_url: String::new(),
+            allow_private_webhook_ips: false,
+        },
+        headless_workers: Vec::new(),
+    };
+    let _watch = start_watch(host_cfg).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // 1. Derived ID includes repo basename when cwd is present
+    let unpinned_repo = tmp.path().join("Billing_API");
+    std::fs::create_dir_all(&unpinned_repo).unwrap();
+    let derived_out = handle_claude_hook(
+        &watch_sock,
+        Some("PreToolUse"),
+        &json!({
+            "session_id": "sess-billing-1",
+            "cwd": unpinned_repo.to_string_lossy(),
+            "tool_name": "mcp__apo__check_inbox",
+            "tool_input": {}
+        })
+        .to_string(),
+    );
+    let derived_id = derived_out["hookSpecificOutput"]["updatedInput"]["agent_id"]
+        .as_str()
+        .unwrap();
+    assert!(
+        derived_id.starts_with("mbp-billing-api-claude-"),
+        "expected repo basename in derived agent_id, got '{}'",
+        derived_id
+    );
+
+    // 2. Safe `.apo-agent` (mode 0600, owned by current UID) pins the repo agent_id,
+    //    and a second concurrent session in the same repo falls back cleanly to a derived ID
+    let pinned_repo = tmp.path().join("web-app");
+    let sub_dir = pinned_repo.join("src");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    let pin_file = pinned_repo.join(".apo-agent");
+    std::fs::write(&pin_file, "# repo pin\nweb-app-main\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&pin_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let first_pinned = handle_claude_hook(
+        &watch_sock,
+        Some("PreToolUse"),
+        &json!({
+            "session_id": "sess-web-1",
+            "cwd": sub_dir.to_string_lossy(),
+            "tool_name": "mcp__apo__check_inbox",
+            "tool_input": {}
+        })
+        .to_string(),
+    );
+    assert_eq!(
+        first_pinned["hookSpecificOutput"]["updatedInput"]["agent_id"],
+        json!("web-app-main")
+    );
+
+    let second_concurrent = handle_claude_hook(
+        &watch_sock,
+        Some("PreToolUse"),
+        &json!({
+            "session_id": "sess-web-2",
+            "cwd": sub_dir.to_string_lossy(),
+            "tool_name": "mcp__apo__check_inbox",
+            "tool_input": {}
+        })
+        .to_string(),
+    );
+    let fallback_id = second_concurrent["hookSpecificOutput"]["updatedInput"]["agent_id"]
+        .as_str()
+        .unwrap();
+    assert!(
+        fallback_id.starts_with("mbp-src-claude-"),
+        "second concurrent session should fall back to derived ID instead of failing on 409, got '{}'",
+        fallback_id
+    );
+
+    // 3. World-writable `.apo-agent` is safely ignored
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let unsafe_repo = tmp.path().join("untrusted-checkout");
+        std::fs::create_dir_all(&unsafe_repo).unwrap();
+        let bad_pin = unsafe_repo.join(".apo-agent");
+        std::fs::write(&bad_pin, "spoofed-agent\n").unwrap();
+        std::fs::set_permissions(&bad_pin, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert_eq!(
+            apo::hooks::resolve_pinned_agent_id(Some(unsafe_repo.to_str().unwrap())),
+            None,
+            "world-writable .apo-agent must be ignored"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_calls_refresh_last_seen_and_respect_configured_peer_window() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("apo.db");
+    let ctrl_sock = tmp.path().join("control.sock");
+
+    let kp = KeyPair::generate();
+    let ctrl_token = generate_token("apo_ctrl");
+    let hub_cfg = HubConfig {
+        owner: "alice".into(),
+        public_authority: "post.alice.ts.net".into(),
+        bind: "127.0.0.1:0".into(),
+        ui_bind: None,
+        contacts_path: None,
+        db_path: db_path.to_string_lossy().into(),
+        control_socket: ctrl_sock.to_string_lossy().into(),
+        key_path: tmp.path().join("key.json").to_string_lossy().into(),
+        extra_key_paths: Vec::new(),
+        control_token_hash: sha256_hex(ctrl_token.as_bytes()),
+        checkpoint_path: tmp.path().join("cp.jsonl").to_string_lossy().into(),
+        lease_ttl_secs: 300,
+        default_msg_ttl_secs: 3600,
+        peer_active_window_mins: 10,
+        max_hop_count: 3,
+        max_turn_count: 30,
+        max_mailbox_queue_depth: 100,
+        rate_limit_per_min: 60,
+        breaker_threshold: 3,
+        breaker_open_secs: 30,
+        outbox_backoff_base_ms: 1000,
+        outbox_max_attempts: 10,
+        trusted_proxy_ips: Vec::new(),
+        trust_loopback_tailscale_proxy: false,
+        notifications: Default::default(),
+        discovery: Default::default(),
+        audit: Default::default(),
+        control_cors: Default::default(),
+    };
+
+    let db = Database::open(&db_path).unwrap();
+    let (host, host_token) = db
+        .enroll_host_sync("box-1", Tier::UntrustedDev, None, "alice")
+        .unwrap();
+    let (sess_a, secret_a) = db
+        .upsert_session(
+            host.clone(),
+            "claude".into(),
+            "sa".into(),
+            None,
+            None,
+            Some("long-runner".into()),
+            false,
+        )
+        .await
+        .unwrap();
+    let secret_a = secret_a.unwrap();
+    let (sess_b, secret_b) = db
+        .upsert_session(
+            host.clone(),
+            "claude".into(),
+            "sb".into(),
+            None,
+            None,
+            Some("observer".into()),
+            false,
+        )
+        .await
+        .unwrap();
+    let secret_b = secret_b.unwrap();
+
+    let server = start_server(hub_cfg, db.clone(), kp).await.unwrap();
+    let mcp_url = format!("http://{}/mcp", server.http_addr);
+    let http = reqwest::Client::new();
+
+    // Backdate `long-runner` to 20 minutes ago (outside configured 10m window)
+    let stale_ts = apo::crypto::format_utc_rfc3339(chrono::Utc::now() - chrono::Duration::minutes(20));
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE sessions SET last_seen_at = ?1 WHERE agent_id = ?2",
+            rusqlite::params![stale_ts, sess_a.agent_id],
+        )
+        .unwrap();
+    }
+
+    // Observer calls list_peers -> `long-runner` should be filtered out by the 10m window
+    let r1: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&host_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "list_peers",
+                "arguments": { "agent_id": sess_b.agent_id, "session_secret": secret_b }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let text1 = r1["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        !text1.contains("long-runner"),
+        "stale agent should be outside configured 10m peer_active_window_mins"
+    );
+
+    // `long-runner` calls an authenticated MCP tool (`check_inbox`) -> refreshes `last_seen_at`!
+    let _r_touch: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&host_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "check_inbox",
+                "arguments": { "agent_id": sess_a.agent_id, "session_secret": secret_a }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Observer calls list_peers again -> `long-runner` is visible again!
+    let r2: Value = http
+        .post(&mcp_url)
+        .bearer_auth(&host_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "list_peers",
+                "arguments": { "agent_id": sess_b.agent_id, "session_secret": secret_b }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let text2 = r2["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text2.contains("long-runner"),
+        "MCP call must refresh last_seen_at so long-running agent reappears in list_peers"
+    );
+}
+
+#[test]
+fn init_tailscale_serve_systemd_unit_and_doctor_same_uid_warning() {
+    let tmp = TempDir::new().unwrap();
+    let bin = env!("CARGO_BIN_EXE_apo");
+    let hub_dir = tmp.path().join("hub");
+    let fake_home = tmp.path().join("home");
+    let apo_home = fake_home.join(".apo");
+    std::fs::create_dir_all(&fake_home).unwrap();
+
+    // 1. `apo init --trust-tailscale-serve --write-systemd`
+    let init_out = Command::new(bin)
+        .args([
+            "init",
+            "--owner",
+            "alice",
+            "--public-authority",
+            "post.alice.ts.net",
+            "--data-dir",
+            hub_dir.to_str().unwrap(),
+            "--trust-tailscale-serve",
+            "--write-systemd",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        init_out.status.success(),
+        "apo init failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    let cfg = HubConfig::load(&hub_dir.join("hub.toml")).unwrap();
+    assert!(cfg.trust_loopback_tailscale_proxy);
+    assert_eq!(cfg.peer_active_window_mins, 120);
+
+    let unit = std::fs::read_to_string(hub_dir.join("apo-hub.service")).unwrap();
+    assert!(unit.contains("User=_apo"));
+    assert!(unit.contains("Group=_apo"));
+    assert!(unit.contains("NoNewPrivileges=true"));
+    assert!(unit.contains("ProtectSystem=strict"));
+    assert!(unit.contains("ReadWritePaths="));
+    assert!(unit.contains("serve --data-dir"));
+
+    // 2. Enroll + install under the same UID -> `apo doctor` warns about shared UID but still exits 0
+    let enroll_out = Command::new(bin)
+        .args([
+            "enroll",
+            "--machine",
+            "shared-box",
+            "--tier",
+            "untrusted_dev",
+            "--data-dir",
+            hub_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(enroll_out.status.success());
+    let enroll_json: Value = serde_json::from_slice(&enroll_out.stdout).unwrap();
+    let token = enroll_json["token"].as_str().unwrap();
+
+    let inst = Command::new(bin)
+        .env("HOME", &fake_home)
+        .args([
+            "install",
+            "--hub",
+            "https://post.alice.ts.net",
+            "--token",
+            token,
+            "--config-dir",
+            apo_home.to_str().unwrap(),
+            "--no-start",
+            "--skip-doctor",
+        ])
+        .output()
+        .unwrap();
+    assert!(inst.status.success());
+
+    let doc = Command::new(bin)
+        .env("HOME", &fake_home)
+        .args([
+            "doctor",
+            "--config",
+            apo_home.join("config.toml").to_str().unwrap(),
+            "--data-dir",
+            hub_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        doc.status.success(),
+        "shared UID warning should not fail doctor: stdout={}",
+        String::from_utf8_lossy(&doc.stdout)
+    );
+    let doc_stdout = String::from_utf8_lossy(&doc.stdout);
+    assert!(
+        doc_stdout.contains("[WARN]") && doc_stdout.contains("share UID"),
+        "expected same-UID isolation warning in doctor output, got:\n{}",
+        doc_stdout
     );
 }

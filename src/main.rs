@@ -1,8 +1,9 @@
 use anyhow::{anyhow, Context, Result};
 use apo::config::{
-    default_apo_home, default_host_config_path, default_hub_dir, expand_tilde, AuditMirrorConfig,
-    BrokerLimits, ContactCard, ContactEntry, ContactKey, ContactKind, ContactsConfig,
-    ControlCorsConfig, DiscoveryConfig, HostConfig, HubConfig, NotificationsConfig,
+    default_apo_home, default_host_config_path, default_hub_dir, default_peer_active_window_mins,
+    expand_tilde, AuditMirrorConfig, BrokerLimits, ContactCard, ContactEntry, ContactKey,
+    ContactKind, ContactsConfig, ControlCorsConfig, DiscoveryConfig, HostConfig, HubConfig,
+    NotificationsConfig,
 };
 use apo::crypto::{
     format_utc_rfc3339, generate_token, normalize_public_authority, set_dir_mode_0700, sha256_hex,
@@ -19,7 +20,8 @@ use apo::server::control_client::{unix_control_request, unix_control_sse};
 use apo::server::start_server;
 use apo::watch::client::watch_ping;
 use apo::watch::install::{
-    format_service_start_hint, run_install, start_watch_service, InstallOptions,
+    format_service_start_hint, run_install, start_watch_service, write_hub_systemd_unit,
+    InstallOptions,
 };
 use apo::watch::notify::notifier_app_dir;
 use apo::watch::start_watch;
@@ -55,6 +57,15 @@ enum Commands {
         bind: String,
         #[arg(long)]
         data_dir: Option<PathBuf>,
+        /// Trust `Tailscale-User-Login` headers from loopback reverse proxies (e.g. `tailscale serve`)
+        #[arg(long)]
+        trust_tailscale_serve: bool,
+        /// Write a hardened `apo-hub.service` systemd unit in `<data_dir>` for running `apo serve` as a dedicated user
+        #[arg(long)]
+        write_systemd: bool,
+        /// Dedicated OS user for `--write-systemd` (default: `_apo`)
+        #[arg(long, default_value = "_apo")]
+        systemd_user: String,
     },
 
     /// Mint a host-scoped enrollment token for a machine
@@ -402,7 +413,18 @@ async fn run_async(cmd: Commands) -> Result<()> {
             public_authority,
             bind,
             data_dir,
-        } => cmd_init(owner, public_authority, bind, data_dir),
+            trust_tailscale_serve,
+            write_systemd,
+            systemd_user,
+        } => cmd_init(
+            owner,
+            public_authority,
+            bind,
+            data_dir,
+            trust_tailscale_serve,
+            write_systemd,
+            systemd_user,
+        ),
 
         Commands::Enroll {
             machine,
@@ -581,6 +603,9 @@ fn cmd_init(
     public_authority: String,
     bind: String,
     data_dir: Option<PathBuf>,
+    trust_tailscale_serve: bool,
+    write_systemd: bool,
+    systemd_user: String,
 ) -> Result<()> {
     let dir = data_dir.unwrap_or_else(default_hub_dir);
     std::fs::create_dir_all(&dir)?;
@@ -624,6 +649,7 @@ fn cmd_init(
         checkpoint_path: checkpoint_path.to_string_lossy().to_string(),
         lease_ttl_secs: 300,
         default_msg_ttl_secs: 86400,
+        peer_active_window_mins: default_peer_active_window_mins(),
         max_hop_count: defaults.max_hop_count,
         max_turn_count: defaults.max_turn_count,
         max_mailbox_queue_depth: defaults.max_mailbox_queue_depth,
@@ -633,7 +659,7 @@ fn cmd_init(
         outbox_backoff_base_ms: 1000,
         outbox_max_attempts: 10,
         trusted_proxy_ips: Vec::new(),
-        trust_loopback_tailscale_proxy: false,
+        trust_loopback_tailscale_proxy: trust_tailscale_serve,
         notifications: NotificationsConfig::default(),
         discovery: DiscoveryConfig::default(),
         audit: AuditMirrorConfig::default(),
@@ -655,12 +681,38 @@ fn cmd_init(
     )?;
     let _ = db.write_checkpoint_sync(&keypair, &checkpoint_path)?;
 
+    let systemd_path = if write_systemd {
+        let apo_bin = std::env::current_exe()
+            .ok()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| "/usr/local/bin/apo".to_string());
+        Some(write_hub_systemd_unit(
+            &apo_bin,
+            &dir,
+            &systemd_user,
+            &dir.join("apo-hub.service"),
+        )?)
+    } else {
+        None
+    };
+
     println!("Initialized APO hub in {}", dir.display());
     println!("  owner:            {}", config.owner);
     println!("  public_authority: {}", config.public_authority);
     println!("  key kid:          {}", keypair.kid);
     println!("  control socket:   {}", control_socket.display());
     println!("  control token:    {} (mode 0600)", control_token_path.display());
+    if trust_tailscale_serve {
+        println!("  tailscale serve:  enabled (trust_loopback_tailscale_proxy = true)");
+    }
+    if let Some(ref unit_path) = systemd_path {
+        println!("  systemd unit:     {}", unit_path.display());
+        println!("\nTo run apo serve as dedicated user '{}' on Linux:", systemd_user);
+        println!("  sudo useradd -r -s /usr/sbin/nologin {}", systemd_user);
+        println!("  sudo chown -R {}:{} '{}'", systemd_user, systemd_user, dir.display());
+        println!("  sudo install -m 0644 '{}' /etc/systemd/system/apo-hub.service", unit_path.display());
+        println!("  sudo systemctl daemon-reload && sudo systemctl enable --now apo-hub.service");
+    }
     Ok(())
 }
 
@@ -989,7 +1041,7 @@ async fn cmd_doctor(config: Option<PathBuf>, data_dir: Option<PathBuf>) -> Resul
     if hub_toml.exists() {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
             if let Ok(meta) = std::fs::metadata(&hub_dir) {
                 let mode = meta.permissions().mode() & 0o777;
                 if mode == 0o700 {
@@ -1001,6 +1053,18 @@ async fn cmd_doctor(config: Option<PathBuf>, data_dir: Option<PathBuf>) -> Resul
                         hub_dir.display()
                     );
                     failures += 1;
+                }
+                if cfg_path.exists() {
+                    if let Ok(host_meta) = std::fs::metadata(&cfg_path) {
+                        if meta.uid() == host_meta.uid() {
+                            println!(
+                                "  [WARN] hub ({}) and host config ({}) share UID {}: agents running as this user can access control.sock and control.token; run `apo serve` under a dedicated `_apo` user (`apo init --write-systemd`) in production",
+                                hub_dir.display(),
+                                cfg_path.display(),
+                                meta.uid()
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -1109,6 +1173,21 @@ async fn cmd_serve(
     ui_bind_override: Option<String>,
 ) -> Result<()> {
     let dir = data_dir.unwrap_or_else(default_hub_dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let host_cfg = default_host_config_path();
+        if let Ok(host_meta) = std::fs::metadata(&host_cfg) {
+            let my_uid = unsafe { libc::geteuid() };
+            if host_meta.uid() == my_uid {
+                tracing::warn!(
+                    "apo serve is running as UID {}, which also owns host config {}: co-located agents under this UID can access control.sock and control.token; run apo serve as a dedicated `_apo` user in production",
+                    my_uid,
+                    host_cfg.display()
+                );
+            }
+        }
+    }
     let mut cfg = HubConfig::load(&dir.join("hub.toml"))
         .with_context(|| format!("load hub.toml from {} (run `apo init` first)", dir.display()))?;
     if let Some(b) = bind_override {

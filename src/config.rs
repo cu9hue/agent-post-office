@@ -227,6 +227,8 @@ pub struct HubConfig {
     pub lease_ttl_secs: i64,
     #[serde(default = "default_msg_ttl_secs")]
     pub default_msg_ttl_secs: i64,
+    #[serde(default = "default_peer_active_window_mins")]
+    pub peer_active_window_mins: i64,
     #[serde(default = "default_max_hop_count")]
     pub max_hop_count: i64,
     #[serde(default = "default_max_turn_count")]
@@ -271,6 +273,10 @@ fn default_msg_ttl_secs() -> i64 {
     86400
 }
 
+pub fn default_peer_active_window_mins() -> i64 {
+    120
+}
+
 fn default_max_hop_count() -> i64 {
     3
 }
@@ -311,6 +317,10 @@ impl HubConfig {
             max_mailbox_queue_depth: self.max_mailbox_queue_depth,
             rate_limit_per_min: self.rate_limit_per_min,
         }
+    }
+
+    pub fn effective_peer_active_window_mins(&self) -> i64 {
+        self.peer_active_window_mins.clamp(1, 10_080)
     }
 
     pub fn contacts_file_path(&self) -> PathBuf {

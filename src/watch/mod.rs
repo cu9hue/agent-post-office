@@ -4,13 +4,14 @@ pub mod notify;
 pub mod state;
 pub mod worker;
 
-use crate::config::HostConfig;
+use crate::config::{expand_tilde, HostConfig};
 use crate::crypto::{set_dir_mode_0700, set_file_mode_0600};
 use crate::db::models::{AgentInboxSummary, StreamEvent};
+use crate::hooks::detect_git_branch;
 use crate::server::UpsertSessionResponse;
 use crate::watch::notify::send_notification;
 use crate::watch::state::WatchState;
-use crate::watch::worker::{FlockGuard, WorkerScheduler};
+use crate::watch::worker::{headless_session_id, FlockGuard, WorkerScheduler};
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
 use futures_util::StreamExt;
@@ -29,6 +30,8 @@ const MAX_WATCH_SOCK_REQUEST_BYTES: u64 = 64 * 1024;
 const WATCH_SOCK_READ_TIMEOUT: Duration = Duration::from_millis(100);
 const MIN_HEALTHY_SSE_DURATION: Duration = Duration::from_secs(10);
 pub const DEFAULT_SSE_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+pub const DEFAULT_HEADLESS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(600);
+const HEADLESS_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const SSE_HEADERS_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
 const MAX_SSE_DATA_BYTES: usize = 2 * 1024 * 1024;
@@ -204,6 +207,60 @@ pub async fn start_watch_with_sse_idle_timeout(
             }
         }
     });
+
+    // Task 3: Register and periodically heartbeat configured `[[headless_workers]]` so sleeping
+    // remote workers remain discoverable in `list_peers` and have cached credentials on wake.
+    if !ctx.config.headless_workers.is_empty() {
+        let ctx_hb = ctx.clone();
+        let mut shutdown_rx_hb = shutdown_tx.subscribe();
+        tokio::spawn(async move {
+            loop {
+                if *shutdown_rx_hb.borrow() {
+                    break;
+                }
+                let mut all_ok = true;
+                for worker in &ctx_hb.config.headless_workers {
+                    let sess_id = headless_session_id(&worker.agent_id);
+                    let cwd_path = expand_tilde(&worker.cwd);
+                    let cwd_str = cwd_path.to_string_lossy().into_owned();
+                    let git_branch = detect_git_branch(Some(&cwd_str));
+                    let has_cached_secret = ctx_hb
+                        .state
+                        .get_cached_session("headless", &sess_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|c| !c.session_secret.is_empty());
+                    if let Err(e) = perform_hub_upsert(
+                        &ctx_hb,
+                        "headless",
+                        &sess_id,
+                        Some(&cwd_str),
+                        git_branch.as_deref(),
+                        Some(&worker.agent_id),
+                        has_cached_secret,
+                    )
+                    .await
+                    {
+                        tracing::debug!(
+                            "headless worker '{}' heartbeat failed: {}",
+                            worker.agent_id,
+                            e
+                        );
+                        all_ok = false;
+                    }
+                }
+                let wait_dur = if all_ok {
+                    DEFAULT_HEADLESS_HEARTBEAT_INTERVAL
+                } else {
+                    HEADLESS_RETRY_INTERVAL
+                };
+                tokio::select! {
+                    _ = shutdown_rx_hb.changed() => break,
+                    _ = tokio::time::sleep(wait_dur) => {}
+                }
+            }
+        });
+    }
 
     Ok(RunningWatch {
         sock_path,
@@ -427,22 +484,36 @@ async fn perform_hub_upsert(
         "{}/v1/host/sessions/upsert",
         ctx.config.hub.url.trim_end_matches('/')
     );
-    let r = ctx
-        .http
-        .post(&url)
-        .bearer_auth(&ctx.host_token)
-        .timeout(Duration::from_secs(3))
-        .json(&json!({
-            "runtime": runtime,
-            "runtime_sess_id": session_id,
-            "cwd": cwd,
-            "git_branch": git_branch,
-            "preferred_agent_id": preferred_agent_id,
-            "refresh_only": refresh_only,
-        }))
-        .send()
+    let send_upsert = |pref: Option<&str>| {
+        ctx.http
+            .post(&url)
+            .bearer_auth(&ctx.host_token)
+            .timeout(Duration::from_secs(3))
+            .json(&json!({
+                "runtime": runtime,
+                "runtime_sess_id": session_id,
+                "cwd": cwd,
+                "git_branch": git_branch,
+                "preferred_agent_id": pref,
+                "refresh_only": refresh_only,
+            }))
+            .send()
+    };
+
+    let mut r = send_upsert(preferred_agent_id)
         .await
         .context("hub upsert request failed")?;
+    // If a pinned interactive repo ID (e.g. `.apo-agent` or `APO_PREFERRED_AGENT_ID`) is already
+    // claimed by another active session (409 Conflict), fall back to a derived ID so the second
+    // session still registers cleanly without weakening server-side anti-squatting.
+    if r.status() == reqwest::StatusCode::CONFLICT
+        && preferred_agent_id.is_some()
+        && runtime != "headless"
+    {
+        r = send_upsert(None)
+            .await
+            .context("hub upsert fallback request failed")?;
+    }
     if !r.status().is_success() {
         anyhow::bail!("hub upsert status {}", r.status());
     }

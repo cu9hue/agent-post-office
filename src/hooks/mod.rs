@@ -1,10 +1,13 @@
 pub mod antigravity;
 pub mod claude;
 
+use crate::policy::validate_agent_id;
 use crate::watch::client::{watch_rpc_sync, watch_rpc_sync_with_timeout};
-use crate::watch::worker::APO_PREFERRED_AGENT_ID_ENV;
+use crate::watch::worker::{
+    headless_session_id, APO_HEADLESS_WORKER_ID_ENV, APO_PREFERRED_AGENT_ID_ENV,
+};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const APO_TOOL_NAMES: &[&str] = &[
@@ -88,19 +91,97 @@ pub fn format_static_unread_notice(unread_count: i64) -> String {
     }
 }
 
+/// Resolve the `(runtime, session_id)` key used against `watch.sock`.
+/// Spawned `[[headless_workers]]` children carry `APO_HEADLESS_WORKER_ID` so they share a stable
+/// `("headless", "headless:<agent_id>")` mailbox across wakes and heartbeats.
+pub(crate) fn resolve_hook_session_identity(
+    runtime: &str,
+    session_id: &str,
+) -> (String, String, Option<String>) {
+    if let Ok(worker_id) = std::env::var(APO_HEADLESS_WORKER_ID_ENV) {
+        let trimmed = worker_id.trim();
+        if !trimmed.is_empty() && validate_agent_id(trimmed).is_ok() {
+            return (
+                "headless".to_string(),
+                headless_session_id(trimmed),
+                Some(trimmed.to_string()),
+            );
+        }
+    }
+    (runtime.to_string(), session_id.to_string(), None)
+}
+
+/// Resolve an optional pinned `preferred_agent_id` for interactive sessions:
+/// 1. `APO_PREFERRED_AGENT_ID` env var (highest precedence)
+/// 2. `.apo-agent` file in `cwd` or an ancestor up to the git root (max 6 levels, never above `$HOME`)
+///    Only regular, non-symlink files owned by the current UID and not group/world-writable are read.
+pub fn resolve_pinned_agent_id(cwd: Option<&str>) -> Option<String> {
+    if let Ok(env_id) = std::env::var(APO_PREFERRED_AGENT_ID_ENV) {
+        let trimmed = env_id.trim();
+        if !trimmed.is_empty() && validate_agent_id(trimmed).is_ok() {
+            return Some(trimmed.to_string());
+        }
+    }
+
+    let start = Path::new(cwd?);
+    let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+    let mut cur = Some(start);
+    for _ in 0..6 {
+        let dir = cur?;
+        let candidate = dir.join(".apo-agent");
+        if let Some(id) = read_safe_agent_pin_file(&candidate) {
+            return Some(id);
+        }
+        // Stop climbing once we reach the repo root or user's HOME directory
+        if dir.join(".git").exists() || home_dir.as_deref() == Some(dir) {
+            break;
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+fn read_safe_agent_pin_file(path: &Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > 256 {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let my_uid = unsafe { libc::geteuid() };
+        if meta.uid() != my_uid {
+            return None;
+        }
+        if (meta.permissions().mode() & 0o022) != 0 {
+            return None;
+        }
+    }
+    let raw = std::fs::read_to_string(path).ok()?;
+    let first_line = raw
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))?;
+    if validate_agent_id(first_line).is_ok() {
+        Some(first_line.to_string())
+    } else {
+        None
+    }
+}
+
 pub(crate) fn lazy_upsert(
     sock_path: &Path,
     runtime: &str,
     session_id: &str,
     cwd: Option<&str>,
+    preferred_override: Option<&str>,
     throttle_secs: i64,
     read_timeout: Duration,
 ) -> Option<(String /* agent_id */, String /* session_secret */)> {
     let git_branch = detect_git_branch(cwd);
-    let preferred_agent_id = std::env::var(APO_PREFERRED_AGENT_ID_ENV)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let preferred_agent_id = preferred_override
+        .map(|s| s.to_string())
+        .or_else(|| resolve_pinned_agent_id(cwd));
     let resp = watch_rpc_sync_with_timeout(
         sock_path,
         &json!({

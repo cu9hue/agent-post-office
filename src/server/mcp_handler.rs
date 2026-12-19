@@ -326,6 +326,18 @@ async fn handle_tool_call(
         Err(e) => return JsonRpcResponse::from_apo_error(id, e),
     };
 
+    // Keep long-running active sessions visible in `list_peers` by refreshing `last_seen_at`
+    // at most once per 60s when they call any authenticated MCP tool.
+    let should_touch = chrono::DateTime::parse_from_rfc3339(&session.last_seen_at)
+        .map(|dt| (chrono::Utc::now() - dt.with_timezone(&chrono::Utc)).num_seconds() >= 60)
+        .unwrap_or(true);
+    if should_touch {
+        let _ = state
+            .db
+            .touch_session_last_seen(session.agent_id.clone())
+            .await;
+    }
+
     let owner = state.config.owner.clone();
 
     match tool_name {
@@ -368,7 +380,12 @@ async fn handle_tool_call(
                     });
                 }
             }
-            match state.db.list_active_peers(owner, caller_tier, 30).await {
+            let active_window_mins = state.config.effective_peer_active_window_mins();
+            match state
+                .db
+                .list_active_peers(owner, caller_tier, active_window_mins)
+                .await
+            {
                 Ok(peers) => {
                     let payload = json!({
                         "peers": peers,

@@ -60,6 +60,7 @@ impl HubFixture {
             checkpoint_path: dir.join("cp.jsonl").to_string_lossy().into(),
             lease_ttl_secs: 300,
             default_msg_ttl_secs: 3600,
+            peer_active_window_mins: 120,
             max_hop_count: 3,
             max_turn_count: 30,
             max_mailbox_queue_depth: 100,

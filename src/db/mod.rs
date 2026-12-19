@@ -468,6 +468,7 @@ impl Database {
             } else {
                 let derived = derive_agent_id(
                     &host.machine_label,
+                    cwd.as_deref(),
                     &runtime,
                     &host.host_id,
                     &runtime_sess_id,
@@ -592,6 +593,20 @@ impl Database {
                 return Ok(None);
             }
             Ok(Some((sess, host)))
+        })
+        .await
+    }
+
+    /// Refresh a session's `last_seen_at` timestamp (throttled by caller on authenticated MCP calls)
+    /// so long-running sessions stay discoverable in `list_peers`.
+    pub async fn touch_session_last_seen(&self, agent_id: String) -> Result<(), ApoError> {
+        let now = utc_now_rfc3339();
+        self.write_tx(move |conn| {
+            conn.execute(
+                "UPDATE sessions SET last_seen_at = ?1 WHERE agent_id = ?2",
+                params![now, agent_id],
+            )?;
+            Ok(())
         })
         .await
     }
@@ -2570,28 +2585,53 @@ impl Database {
 // Internal SQL Helpers (always invoked inside a transaction / read connection)
 // -----------------------------------------------------------------------------
 
+fn sanitize_id_segment(raw: &str, max_len: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_len));
+    let mut prev_dash = true;
+    for c in raw.chars() {
+        let mapped = if c.is_ascii_alphanumeric() {
+            c.to_ascii_lowercase()
+        } else {
+            '-'
+        };
+        if mapped == '-' {
+            if !prev_dash && out.len() < max_len {
+                out.push('-');
+                prev_dash = true;
+            }
+        } else {
+            if out.len() >= max_len {
+                break;
+            }
+            out.push(mapped);
+            prev_dash = false;
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
 fn derive_agent_id(
     machine_label: &str,
+    cwd: Option<&str>,
     runtime: &str,
     host_id: &str,
     runtime_sess_id: &str,
 ) -> String {
-    let mut clean_label: String = machine_label
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' {
-                c.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .take(32)
-        .collect();
+    let mut clean_label = sanitize_id_segment(machine_label, 20);
     if clean_label.is_empty() {
         clean_label = "host".to_string();
     }
+    let repo_seg = cwd
+        .and_then(|p| Path::new(p).file_name())
+        .and_then(|n| n.to_str())
+        .map(|s| sanitize_id_segment(s, 16))
+        .filter(|s| !s.is_empty());
+
     let digest = sha256_hex(format!("{}:{}:{}", host_id, runtime, runtime_sess_id).as_bytes());
-    format!("{}-{}-{}", clean_label, runtime, &digest[..6])
+    match repo_seg {
+        Some(repo) => format!("{}-{}-{}-{}", clean_label, repo, runtime, &digest[..6]),
+        None => format!("{}-{}-{}", clean_label, runtime, &digest[..6]),
+    }
 }
 
 fn read_min_retained_in_tx(conn: &Connection) -> Result<i64, ApoError> {
