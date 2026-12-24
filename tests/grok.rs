@@ -267,3 +267,86 @@ async fn stateless_mcp_negotiates_http_and_rejects_browser_origins() {
     assert_eq!(client.get(&url).send().await.unwrap().status(), 405);
     server.shutdown_and_drain().await;
 }
+
+#[tokio::test]
+async fn wakeups_retry_without_forwarding_mail_or_consuming_it() {
+    use axum::{
+        http::{HeaderMap, StatusCode},
+        routing::post,
+        Json, Router,
+    };
+    use tokio::time::{timeout, Duration};
+    let (dir, cfg, db) = hub();
+    let grok = enroll(dir.path(), "grok");
+    let sender = enroll(dir.path(), "sender");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let (ready, gate) = tokio::sync::watch::channel(false);
+    let router = Router::new().route(
+        "/wake",
+        post(move |headers: HeaderMap, Json(payload): Json<Value>| {
+            let tx = tx.clone();
+            let success = *gate.borrow();
+            async move {
+                tx.send((headers, payload)).await.unwrap();
+                if success {
+                    StatusCode::OK
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+            }
+        }),
+    );
+    let receiver = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    apo::crypto::write_secret_file_0600(
+        &dir.path().join("grok-webhooks.toml"),
+        format!("[grok]\nurl = \"http://{addr}/wake\"\nkey = \"local-test-key\"\n").as_bytes(),
+    )
+    .unwrap();
+    let kp = KeyPair::load_from_path(Path::new(&cfg.key_path)).unwrap();
+    let mut server = start_server(cfg, db, kp).await.unwrap();
+    let url = format!("http://{}/mcp/grok", server.http_addr);
+    let send = || json!({"to":"grok","body":"private test message"});
+    call(&format!("{url}/sender"), &sender, "send_message", send()).await;
+    for _ in 0..2 {
+        let (headers, body) = timeout(Duration::from_secs(6), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(headers["authorization"], "Bearer local-test-key");
+        assert_eq!(
+            body,
+            json!({"event":"message.deliverable","agent_id":"grok"})
+        );
+        ready.send(true).unwrap();
+    }
+    assert!(timeout(Duration::from_millis(2300), rx.recv())
+        .await
+        .is_err());
+    let inbox = call(&format!("{url}/grok"), &grok, "check_inbox", json!({})).await;
+    assert_eq!(inbox["messages"].as_array().unwrap().len(), 1);
+    call(&format!("{url}/sender"), &sender, "send_message", send()).await;
+    timeout(Duration::from_secs(6), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    server.shutdown_and_drain().await;
+    receiver.abort();
+}
+
+#[tokio::test]
+async fn unsafe_wakeup_configuration_fails_without_echoing_secrets() {
+    let (dir, cfg, db) = hub();
+    let kp = KeyPair::load_from_path(Path::new(&cfg.key_path)).unwrap();
+    apo::crypto::write_secret_file_0600(
+        &dir.path().join("grok-webhooks.toml"),
+        b"[grok]\nurl = 'http://169.254.169.254/secret-path'\nkey = 'secret-key'\n",
+    )
+    .unwrap();
+    let result = start_server(cfg, db, kp).await;
+    let err = result
+        .err()
+        .expect("unsafe destination must fail validation");
+    assert!(!format!("{err:#}").contains("secret"));
+}

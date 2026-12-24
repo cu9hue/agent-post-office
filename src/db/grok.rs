@@ -58,3 +58,33 @@ impl Database {
         })
     }
 }
+
+impl Database {
+    /// Snapshot the latest delivery without acquiring the bot's inbox lease.
+    pub(crate) async fn grok_wakeup_seq(
+        &self,
+        agent_id: String,
+        owner: String,
+    ) -> Result<Option<i64>, ApoError> {
+        self.read(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let now = utc_now_rfc3339();
+            let scopes = ["global".to_owned(), format!("agent:{agent_id}")];
+            if check_halts_in_tx(&tx, &scopes)?.is_some()
+                || count_deliverable_for_addr(&tx, &format_address(&agent_id, &owner), &now)? == 0
+            {
+                return Ok(None);
+            }
+            Ok(tx.query_row(
+                "SELECT MAX(e.event_seq) FROM stream_events e
+                 JOIN hosts h ON h.host_id = e.target_host_id
+                 WHERE e.target_host_id = ?1 AND e.target_agent_id = ?2
+                   AND e.event_type = 'message.deliverable'
+                   AND h.revoked_at IS NULL AND (h.expires_at IS NULL OR h.expires_at > ?3)",
+                params![grok_host_id(&agent_id), agent_id, now],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+    }
+}

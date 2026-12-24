@@ -3,6 +3,7 @@ pub mod audit_mirror;
 pub mod control_client;
 pub mod federation;
 mod grok;
+mod grok_wakeup;
 pub mod mcp_handler;
 pub mod outbox;
 pub mod tier0;
@@ -1774,6 +1775,7 @@ pub async fn start_server(
     db: Database,
     keypair: KeyPair,
 ) -> Result<RunningServer> {
+    let wakeups = grok_wakeup::load(&config.db_path)?;
     let extra_keys = config.load_extra_keypairs()?;
     let state = AppState::new(config.clone(), db, keypair);
     for ek in extra_keys {
@@ -1848,6 +1850,10 @@ pub async fn start_server(
         state.clone(),
         shutdown_rx_outbox,
     ));
+
+    for wakeup in wakeups {
+        task_handles.push(tokio::spawn(wakeup.run(state.clone(), shutdown_tx.subscribe())));
+    }
 
     // Dedicated audit checkpoint webhook mirror worker (isolated from approval webhooks, flushes on shutdown)
     task_handles.push(audit_mirror::spawn_audit_mirror_worker(
