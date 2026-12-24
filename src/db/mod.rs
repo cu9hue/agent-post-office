@@ -1,4 +1,5 @@
 pub mod audit;
+pub mod grok;
 pub mod models;
 pub mod phase2;
 pub mod phase3;
@@ -632,7 +633,7 @@ impl Database {
                             s.tainted, s.cwd, s.git_branch, s.status_summary, s.last_seen_at
                      FROM sessions s
                      JOIN hosts h ON h.host_id = s.host_id
-                     WHERE s.last_seen_at >= ?1
+                     WHERE (s.last_seen_at >= ?1 OR s.runtime = 'grok')
                        AND h.revoked_at IS NULL
                        AND (h.expires_at IS NULL OR h.expires_at > ?2)
                        AND h.tier = 'untrusted_dev'
@@ -643,7 +644,7 @@ impl Database {
                             s.tainted, s.cwd, s.git_branch, s.status_summary, s.last_seen_at
                      FROM sessions s
                      JOIN hosts h ON h.host_id = s.host_id
-                     WHERE s.last_seen_at >= ?1
+                     WHERE (s.last_seen_at >= ?1 OR s.runtime = 'grok')
                        AND h.revoked_at IS NULL
                        AND (h.expires_at IS NULL OR h.expires_at > ?2)
                      ORDER BY s.last_seen_at DESC"

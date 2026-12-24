@@ -2,6 +2,7 @@ pub mod a2a;
 pub mod audit_mirror;
 pub mod control_client;
 pub mod federation;
+mod grok;
 pub mod mcp_handler;
 pub mod outbox;
 pub mod tier0;
@@ -814,6 +815,7 @@ pub fn build_http_router(app: Arc<AppState>) -> Router {
         )
         // Host Plane
         .route("/mcp", post(post_mcp))
+        .route("/mcp/grok/{agent_id}", post(grok::post_mcp))
         .route("/v1/host/sessions/upsert", post(post_host_session_upsert))
         .route("/v1/host/events", get(get_host_events))
         .route("/v1/host/inbox/summary", get(get_host_inbox_summary))

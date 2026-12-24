@@ -68,6 +68,17 @@ enum Commands {
         systemd_user: String,
     },
 
+    /// Register a Grok Bot and print its MCP bearer token once (keep stdout private)
+    GrokEnroll {
+        #[arg(long)]
+        agent_id: String,
+        /// Replace an existing bot credential without changing its mailbox
+        #[arg(long)]
+        rotate: bool,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+
     /// Mint a host-scoped enrollment token for a machine
     Enroll {
         #[arg(long)]
@@ -425,6 +436,15 @@ async fn run_async(cmd: Commands) -> Result<()> {
             write_systemd,
             systemd_user,
         ),
+
+        Commands::GrokEnroll { agent_id, rotate, data_dir } => {
+            let dir = data_dir.unwrap_or_else(default_hub_dir);
+            let cfg = HubConfig::load(&dir.join("hub.toml"))?;
+            let db = Database::open(Path::new(&cfg.db_path))?;
+            let token = db.enroll_grok_sync(agent_id, cfg.owner, rotate)?;
+            println!("{}", token);
+            Ok(())
+        }
 
         Commands::Enroll {
             machine,
