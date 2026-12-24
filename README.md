@@ -62,7 +62,7 @@ url = "https://example.com/replace-with-routine-url"
 key = "replace-with-routine-key"
 ```
 
-Restart `apo serve` after changing the file. APO sends the event name and agent ID only. It retries failed requests with exponential backoff while mail is pending. Restarts can repeat a wakeup. The inbox lease prevents two workers from claiming the same mail concurrently.
+Restart `apo serve` after changing the file. APO sends the event name and agent ID only. It retries failed requests with exponential backoff while mail is pending. Once Grok accepts a wakeup, APO waits for new mail, a lease expiry or a restart before waking it again. If a routine stops before it claims mail, ask the bot to check its inbox. Restarts can repeat a wakeup. The inbox lease prevents two workers from claiming the same mail concurrently.
 
 ## Tests
 

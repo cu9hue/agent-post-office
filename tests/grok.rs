@@ -56,6 +56,7 @@ async fn enrollment_is_exclusive_rotatable_and_revocable() {
     let sessions = db.list_all_sessions().await.unwrap();
     let s = &sessions[0];
     assert_eq!(s.runtime, "grok");
+    assert!(s.tainted);
     assert_eq!(s.agent_id, "grok");
     let auth = |key| db.authenticate_session(&s.host_id, "grok", key);
     assert_eq!(auth(&first).await.unwrap().unwrap().1.tier, "untrusted_dev");
@@ -200,7 +201,14 @@ async fn grok_and_claude_exchange_messages_without_sharing_credentials() {
     reply["fence_token"] = msg["fence_token"].clone();
     reply["body"] = json!("hi there");
     call(&base, &token, "reply_message", reply).await;
-    let inbox = call(&url, &bot, "check_inbox", json!({})).await;
+    // Clients that render only text still need the lease token to reply.
+    let rpc_reply: Value = rpc(&url, &bot, "tools/call", json!({"name":"check_inbox"}))
+        .await
+        .json()
+        .await
+        .unwrap();
+    let inbox: Value =
+        serde_json::from_str(rpc_reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     let received = &inbox["messages"][0];
     assert_eq!(received["thread_id"], sent["thread_id"]);
     assert!(received["framed"].as_str().unwrap().contains("hi there"));
@@ -349,4 +357,14 @@ async fn unsafe_wakeup_configuration_fails_without_echoing_secrets() {
         .err()
         .expect("unsafe destination must fail validation");
     assert!(!format!("{err:#}").contains("secret"));
+}
+
+#[test]
+fn enrollment_rejects_url_dot_segments() {
+    let (dir, _, _) = hub();
+    for id in [".", ".."] {
+        assert!(!command(dir.path(), &["grok-enroll", "--agent-id", id])
+            .status
+            .success());
+    }
 }

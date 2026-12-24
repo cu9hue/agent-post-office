@@ -13,6 +13,11 @@ impl Database {
         rotate: bool,
     ) -> Result<String, ApoError> {
         validate_agent_id(&agent_id)?;
+        if matches!(agent_id.as_str(), "." | "..") {
+            return Err(ApoError::BadRequest(
+                "bot ID must be a URL path segment".into(),
+            ));
+        }
         self.write_tx_sync(move |conn| {
             let now = utc_now_rfc3339();
             let host_id = grok_host_id(&agent_id);
@@ -44,8 +49,8 @@ impl Database {
                     params![host_id, format!("grok-{agent_id}")],
                 )?;
                 conn.execute(
-                    "INSERT INTO sessions(agent_id, host_id, runtime, runtime_sess_id, session_secret_hash, last_seen_at)
-                     VALUES (?1, ?2, 'grok', ?1, ?3, ?4)",
+                    "INSERT INTO sessions(agent_id, host_id, runtime, runtime_sess_id, session_secret_hash, tainted, last_seen_at)
+                     VALUES (?1, ?2, 'grok', ?1, ?3, 1, ?4)",
                     params![agent_id, host_id, hash, now],
                 )?;
                 "grok.enrolled"

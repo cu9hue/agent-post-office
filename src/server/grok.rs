@@ -67,9 +67,15 @@ pub(super) async fn post_mcp(
             ))
             .into_response());
         }
-        return Ok(
-            Json(call_authenticated(app, session, host, req.id, name, args).await).into_response(),
-        );
+        let mut reply = call_authenticated(app, session, host, req.id, name, args).await;
+        // Some connectors only show text. Keep the fence token available for replies.
+        if name == "check_inbox" {
+            if let Some(result) = reply.result.as_mut() {
+                result["content"][0]["text"] =
+                    Value::String(result["structuredContent"].to_string());
+            }
+        }
+        return Ok(Json(reply).into_response());
     }
     let mut response = handle_mcp_rpc(app, host, req).await;
     if let Some(tools) = response
