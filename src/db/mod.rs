@@ -656,7 +656,7 @@ impl Database {
         let now_dt = Utc::now();
         let now = format_utc_rfc3339(now_dt);
         let cutoff = format_utc_rfc3339(now_dt - Duration::minutes(active_window_mins));
-        // Terminal discovery refreshes every minute. Retire closed terminals quickly.
+        // Allow missed one-minute heartbeats before hiding a terminal from peers.
         let terminal_cutoff = format_utc_rfc3339(now_dt - Duration::minutes(3));
         self.read(move |conn| {
             let sql = match caller_tier {

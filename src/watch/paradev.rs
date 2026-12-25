@@ -1,4 +1,3 @@
-//! Attach open Paradev terminals to watch's existing session and delivery stream.
 use super::{perform_hub_upsert, WatchContext};
 use crate::config::{expand_tilde, HostConfig, ParadevConfig};
 use crate::hooks::APO_TOOL_NAMES;
@@ -153,8 +152,8 @@ async fn sync_terminal(
     if inbox.unread_count == 0 || inbox.latest_deliverable_seq <= inbox.last_nudged_seq {
         return Ok(());
     }
-    // Recheck just before submitting. Never answer a permission prompt or send
-    // the sender's text to the terminal.
+    // A permission prompt may have opened since the snapshot.
+    // Use a fixed notice so sender text cannot become terminal input.
     let details: Value = serde_json::from_slice(
         &cli(
             bin,

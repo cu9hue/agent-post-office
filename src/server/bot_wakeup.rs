@@ -96,8 +96,7 @@ impl Wakeup {
         let mut delivered = None;
         let mut delay = 2;
         loop {
-            // Check on startup and after missed events. A restart may repeat a wake,
-            // but only check_inbox can lease mail.
+            // A restart may repeat a wake, but only check_inbox leases mail.
             let seq = app
                 .db
                 .bot_wakeup_seq(self.kind, self.agent_id.clone(), app.config.owner.clone())

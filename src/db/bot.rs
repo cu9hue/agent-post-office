@@ -80,7 +80,7 @@ impl Database {
         })
     }
 
-    /// Snapshot the latest delivery without acquiring the bot's inbox lease.
+    /// A webhook must leave the mail available for the bot to lease with check_inbox.
     pub(crate) async fn bot_wakeup_seq(
         &self,
         kind: BotKind,

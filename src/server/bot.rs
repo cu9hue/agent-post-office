@@ -37,8 +37,7 @@ fn valid_args(args: &Value) -> bool {
     args.is_object() && args.get("agent_id").is_none() && args.get("session_secret").is_none()
 }
 
-/// A JSON adapter for sessions without an MCP client. All access checks and
-/// lease semantics are shared with the MCP tools.
+/// Bots without an MCP client need the same access checks and leases as MCP callers.
 pub(super) async fn post_tool(
     State(plane): State<PlaneState>,
     Path((agent_id, tool)): Path<(String, String)>,
@@ -68,7 +67,6 @@ pub(super) async fn post_tool(
     Ok(Json(reply.result.unwrap_or_default()["structuredContent"].take()).into_response())
 }
 
-/// Stateless Streamable HTTP for server-side connectors.
 pub(super) async fn post_mcp(
     State(plane): State<PlaneState>,
     Extension(kind): Extension<BotKind>,
