@@ -126,6 +126,7 @@ pub fn run_install(opts: &InstallOptions) -> Result<InstallSummary> {
                 state_db: state_db.to_string_lossy().to_string(),
             },
             notifications: NotificationsConfig::default(),
+            paradev: None,
             headless_workers: Vec::new(),
         }
     };

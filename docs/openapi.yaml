@@ -872,7 +872,7 @@ components:
           type: string
         runtime:
           type: string
-          enum: [claude, antigravity, headless]
+          enum: [claude, antigravity, headless, paradev, bot, grok]
         runtime_sess_id:
           type: string
         tainted:
@@ -907,7 +907,7 @@ components:
           type: boolean
         runtime:
           type: string
-          enum: [claude, antigravity, headless]
+          enum: [claude, antigravity, headless, paradev, bot, grok]
         runtime_sess_id:
           type: string
         tainted:

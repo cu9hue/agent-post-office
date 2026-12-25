@@ -26,11 +26,23 @@ Owns: Length-prefixed signing preimage construction and pinned single-key or key
 Where: `src/crypto/mod.rs`
 Depends on: KeyPair
 
+## BotEnrollArgs
+What: Local command for enrolling a bot or rotating its bearer token.
+Owns: Selects the hub database and prints the new token once to stdout.
+Where: `src/main.rs`
+Depends on: BotKind, Database
+
+## BotKind
+What: The distinction between a generic bot and a Grok bot.
+Owns: Maps each kind to its runtime name and derives a host ID for each bot.
+Where: `src/db/bot.rs`
+Depends on: —
+
 ## Database
 What: Single-writer SQLite WAL store owning all persistent hub state and post-commit event emission.
 Owns: Serialized `BEGIN IMMEDIATE` write thread emitting `StreamEvent`s immediately after `COMMIT`, dual-CAS message state, delivery leases, sticky taint, thread ACLs, outbox, approvals, halts, and hash-chained `audit_events`.
-Where: `src/db/mod.rs`, `src/db/phase2.rs`, `src/db/phase3.rs`
-Depends on: AuditCheckpoint, KeyPair, Tier
+Where: `src/db/mod.rs`, `src/db/bot.rs`, `src/db/grok.rs`, `src/db/phase2.rs`, `src/db/phase3.rs`
+Depends on: AuditCheckpoint, BotKind, KeyPair, Tier
 
 ## FastLaneSemaphores
 What: Per-handler concurrency gate bounding simultaneous Fast Lane script executions.
@@ -74,9 +86,15 @@ Owns: SHA-256-hashed 120-second single-use bootstrap nonces and 600-second appro
 Where: `src/server/ui.rs`
 Depends on: —
 
+## Wakeup
+What: A hub worker that alerts one bot when its mailbox has deliverable mail.
+Owns: Webhook URL and key, the last delivery sequence it announced, and retry delays. It leaves the inbox lease for the bot.
+Where: `src/server/bot_wakeup.rs`
+Depends on: AppState, BotKind
+
 ## WatchState
 What: Local SQLite WAL store for `apo watch` caching session credentials and monotonic hook watermarks.
-Owns: Persisted `last_event_seq`, stale-replay guards (`last_applied_seq`), and atomic `BEGIN IMMEDIATE` `check_and_latch` returning static unread counts with zero peer text.
+Owns: Paradev terminal bindings, notice sequences, persisted `last_event_seq`, and stale-replay guards (`last_applied_seq`). An atomic `check_and_latch` returns unread counts without peer text.
 Where: `src/watch/state.rs`
 Depends on: —
 

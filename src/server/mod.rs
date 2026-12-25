@@ -1,5 +1,7 @@
 pub mod a2a;
 pub mod audit_mirror;
+mod bot;
+mod bot_wakeup;
 pub mod control_client;
 pub mod federation;
 pub mod mcp_handler;
@@ -13,7 +15,7 @@ use crate::db::models::{
     ApoError, AuditVerifyReport, CircuitBreaker, ControlContactInfo, Host, StreamEvent,
     TraceUsageInput,
 };
-use crate::db::Database;
+use crate::db::{bot::BotKind, Database};
 use crate::policy::sandbox::FastLaneSemaphores;
 use crate::policy::Tier;
 use crate::server::mcp_handler::{handle_mcp_rpc, JsonRpcRequest};
@@ -814,6 +816,15 @@ pub fn build_http_router(app: Arc<AppState>) -> Router {
         )
         // Host Plane
         .route("/mcp", post(post_mcp))
+        .route(
+            "/mcp/grok/{agent_id}",
+            post(bot::post_mcp).layer(axum::Extension(BotKind::Grok)),
+        )
+        .route(
+            "/mcp/bot/{agent_id}",
+            post(bot::post_mcp).layer(axum::Extension(BotKind::Bot)),
+        )
+        .route("/v1/bots/{agent_id}/{tool}", post(bot::post_tool))
         .route("/v1/host/sessions/upsert", post(post_host_session_upsert))
         .route("/v1/host/events", get(get_host_events))
         .route("/v1/host/inbox/summary", get(get_host_inbox_summary))
@@ -869,6 +880,8 @@ pub struct UpsertSessionRequest {
     pub preferred_agent_id: Option<String>,
     #[serde(default)]
     pub refresh_only: bool,
+    #[serde(default)]
+    pub initial_summary: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -898,7 +911,7 @@ async fn post_host_session_upsert(
     let (sess, raw_secret) = plane
         .app
         .db
-        .upsert_session(
+        .upsert_session_with_summary(
             host,
             body.runtime,
             body.runtime_sess_id,
@@ -906,6 +919,8 @@ async fn post_host_session_upsert(
             body.git_branch,
             body.preferred_agent_id,
             body.refresh_only,
+            body.initial_summary
+                .map(|s| crate::policy::sanitize_display_name(&s, "")),
         )
         .await?;
     Ok(Json(UpsertSessionResponse {
@@ -1772,6 +1787,7 @@ pub async fn start_server(
     db: Database,
     keypair: KeyPair,
 ) -> Result<RunningServer> {
+    let wakeups = bot_wakeup::load(&config.db_path)?;
     let extra_keys = config.load_extra_keypairs()?;
     let state = AppState::new(config.clone(), db, keypair);
     for ek in extra_keys {
@@ -1846,6 +1862,10 @@ pub async fn start_server(
         state.clone(),
         shutdown_rx_outbox,
     ));
+
+    for wakeup in wakeups {
+        task_handles.push(tokio::spawn(wakeup.run(state.clone(), shutdown_tx.subscribe())));
+    }
 
     // Dedicated audit checkpoint webhook mirror worker (isolated from approval webhooks, flushes on shutdown)
     task_handles.push(audit_mirror::spawn_audit_mirror_worker(
