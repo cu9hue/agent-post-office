@@ -187,6 +187,7 @@ pub(crate) fn lazy_upsert(
         &json!({
             "op": "upsert_session",
             "runtime": runtime,
+            "paradev_terminal": crate::watch::paradev::terminal_id(),
             "session_id": session_id,
             "cwd": cwd,
             "git_branch": git_branch,
@@ -219,6 +220,7 @@ pub(crate) fn query_check_and_latch(
         &json!({
             "op": "check_and_latch",
             "runtime": runtime,
+            "paradev_terminal": crate::watch::paradev::terminal_id(),
             "session_id": session_id,
             "latch": latch,
         }),

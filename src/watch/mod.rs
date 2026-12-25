@@ -239,6 +239,7 @@ pub async fn start_watch_with_sse_idle_timeout(
                         git_branch.as_deref(),
                         Some(&worker.agent_id),
                         has_cached_secret,
+                        None,
                     )
                     .await
                     {
@@ -319,6 +320,20 @@ async fn handle_watch_conn(ctx: Arc<WatchContext>, stream: UnixStream) -> Result
 
 async fn dispatch_watch_rpc(ctx: &Arc<WatchContext>, req: Value) -> Value {
     let op = req.get("op").and_then(|v| v.as_str()).unwrap_or("");
+    // Native hooks and the CLI share the mailbox discovered by the watcher.
+    let paradev_id = if ctx.config.paradev.is_some() {
+        req["paradev_terminal"].as_str().and_then(|terminal| {
+            let engine = match (op, req["runtime"].as_str()) {
+                ("paradev_session", _) => req["engine"].as_str(),
+                ("upsert_session" | "check_and_latch", Some("claude")) => Some("claude"),
+                ("upsert_session" | "check_and_latch", Some("antigravity")) => Some("agy"),
+                _ => return None,
+            };
+            ctx.state.paradev_session(terminal, engine).ok().flatten()
+        })
+    } else {
+        None
+    };
     match op {
         "ping" => {
             let seq = *ctx.seq_rx.borrow();
@@ -348,6 +363,17 @@ async fn dispatch_watch_rpc(ctx: &Arc<WatchContext>, req: Value) -> Value {
                     let cur = *ctx.seq_rx.borrow();
                     json!({ "ok": true, "synced": cur >= min_seq, "event_seq": cur })
                 }
+            }
+        }
+
+        "paradev_session" | "upsert_session" if op == "paradev_session" || paradev_id.is_some() => {
+            match paradev_id
+                .and_then(|id| ctx.state.get_cached_session("paradev", &id).ok().flatten())
+            {
+                Some(s) => {
+                    json!({"ok":true, "cached":true,"agent_id":s.agent_id,"session_secret":s.session_secret})
+                }
+                None => json!({"ok":false,"error":"unregistered Paradev terminal"}),
             }
         }
 
@@ -414,6 +440,7 @@ async fn dispatch_watch_rpc(ctx: &Arc<WatchContext>, req: Value) -> Value {
                                     bg_branch.as_deref(),
                                     bg_pref.as_deref(),
                                     true,
+                                    None,
                                 )
                                 .await;
                             });
@@ -438,6 +465,7 @@ async fn dispatch_watch_rpc(ctx: &Arc<WatchContext>, req: Value) -> Value {
                 git_branch.as_deref(),
                 preferred_agent_id.as_deref(),
                 false,
+                None,
             )
             .await
             {
@@ -451,14 +479,6 @@ async fn dispatch_watch_rpc(ctx: &Arc<WatchContext>, req: Value) -> Value {
             }
         }
 
-        "paradev_session" if ctx.config.paradev.is_some() => {
-            let id = req.get("session_id").and_then(Value::as_str).unwrap_or("");
-            match ctx.state.get_cached_session("paradev", id) {
-                Ok(Some(s)) => json!({"agent_id":s.agent_id,"session_secret":s.session_secret}),
-                _ => json!({"error":"unregistered Paradev terminal"}),
-            }
-        }
-
         // Atomic check_and_latch: returns static counts only (zero peer text)
         "check_and_latch" => {
             let Some(runtime) = req.get("runtime").and_then(|v| v.as_str()) else {
@@ -466,6 +486,10 @@ async fn dispatch_watch_rpc(ctx: &Arc<WatchContext>, req: Value) -> Value {
             };
             let Some(session_id) = req.get("session_id").and_then(|v| v.as_str()) else {
                 return json!({ "ok": false, "error": "missing session_id" });
+            };
+            let (runtime, session_id) = match paradev_id.as_deref() {
+                Some(id) => ("paradev", id),
+                None => (runtime, session_id),
             };
             let latch = req.get("latch").and_then(|v| v.as_bool()).unwrap_or(true);
             match ctx.state.check_and_latch(runtime, session_id, latch) {
@@ -490,6 +514,7 @@ async fn dispatch_watch_rpc(ctx: &Arc<WatchContext>, req: Value) -> Value {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn perform_hub_upsert(
     ctx: &WatchContext,
     runtime: &str,
@@ -498,6 +523,7 @@ async fn perform_hub_upsert(
     git_branch: Option<&str>,
     preferred_agent_id: Option<&str>,
     refresh_only: bool,
+    initial_summary: Option<&str>,
 ) -> Result<crate::watch::state::CachedSession> {
     let url = format!(
         "{}/v1/host/sessions/upsert",
@@ -515,6 +541,7 @@ async fn perform_hub_upsert(
                 "git_branch": git_branch,
                 "preferred_agent_id": pref,
                 "refresh_only": refresh_only,
+                "initial_summary": initial_summary,
             }))
             .send()
     };

@@ -82,6 +82,14 @@ impl WatchState {
              CREATE INDEX IF NOT EXISTS idx_watch_sessions_agent
                  ON watch_sessions(agent_id);
 
+             CREATE TABLE IF NOT EXISTS paradev_terminals (
+                 terminal TEXT PRIMARY KEY,
+                 workspace TEXT NOT NULL,
+                 engine TEXT NOT NULL,
+                 session TEXT NOT NULL,
+                 seen INTEGER NOT NULL
+             );
+
              CREATE TABLE IF NOT EXISTS watch_inbox (
                  agent_id               TEXT PRIMARY KEY,
                  unread_count           INTEGER NOT NULL DEFAULT 0,
@@ -139,6 +147,51 @@ impl WatchState {
             params![next.to_string()],
         )?;
         Ok(next)
+    }
+
+    // Keep a mailbox across watcher restarts, but retire it when the terminal
+    // disappears, changes workspace or switches to a different agent.
+    pub(super) fn sync_paradev_terminals(&self, active: &[(&str, &str, &str)]) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let now = chrono::Utc::now().timestamp();
+        tx.execute("UPDATE paradev_terminals SET seen = 0", [])?;
+        for &(terminal, workspace, engine) in active {
+            tx.execute(
+                "INSERT INTO paradev_terminals (terminal, workspace, engine, session, seen)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(terminal) DO UPDATE SET seen = excluded.seen,
+                    session = CASE WHEN workspace = excluded.workspace AND engine = excluded.engine
+                                   THEN session ELSE excluded.session END,
+                    workspace = excluded.workspace, engine = excluded.engine",
+                params![
+                    terminal,
+                    workspace,
+                    engine,
+                    crate::crypto::generate_id("pd"),
+                    now
+                ],
+            )?;
+        }
+        tx.execute("DELETE FROM paradev_terminals WHERE seen = 0", [])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(super) fn paradev_session(
+        &self,
+        terminal: &str,
+        engine: Option<&str>,
+    ) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT session FROM paradev_terminals WHERE terminal = ?1
+             AND (?2 IS NULL OR engine = ?2) AND seen >= ?3",
+                params![terminal, engine, chrono::Utc::now().timestamp() - 180],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     pub fn get_cached_session(

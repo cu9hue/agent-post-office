@@ -370,13 +370,41 @@ impl Database {
         preferred_agent_id: Option<String>,
         refresh_only: bool,
     ) -> Result<(Session, Option<String /* raw_session_secret */>), ApoError> {
+        self.upsert_session_with_summary(
+            host,
+            runtime,
+            runtime_sess_id,
+            cwd,
+            git_branch,
+            preferred_agent_id,
+            refresh_only,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn upsert_session_with_summary(
+        &self,
+        host: Host,
+        runtime: String,
+        runtime_sess_id: String,
+        cwd: Option<String>,
+        git_branch: Option<String>,
+        preferred_agent_id: Option<String>,
+        refresh_only: bool,
+        initial_summary: Option<String>,
+    ) -> Result<(Session, Option<String /* raw_session_secret */>), ApoError> {
         if runtime_sess_id.trim().is_empty() {
             return Err(ApoError::BadRequest(
                 "runtime_sess_id is required".to_string(),
             ));
         }
         // Bot sessions require separate operator enrollment.
-        if !matches!(runtime.as_str(), "claude" | "antigravity" | "headless" | "paradev") {
+        if !matches!(
+            runtime.as_str(),
+            "claude" | "antigravity" | "headless" | "paradev"
+        ) {
             return Err(ApoError::BadRequest(format!(
                 "invalid runtime '{}': must be 'claude', 'antigravity', 'headless', or 'paradev'",
                 runtime
@@ -490,7 +518,7 @@ impl Database {
             conn.execute(
                 "INSERT INTO sessions
                  (agent_id, host_id, runtime, runtime_sess_id, session_secret_hash, tainted, seen_cursor, cwd, git_branch, status_summary, last_seen_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, NULL, ?9)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?10, ?9)",
                 params![
                     agent_id,
                     host.host_id,
@@ -500,7 +528,8 @@ impl Database {
                     initial_tainted,
                     cwd,
                     git_branch,
-                    now
+                    now,
+                    initial_summary
                 ],
             )?;
 
@@ -530,7 +559,7 @@ impl Database {
                     seen_cursor: 0,
                     cwd,
                     git_branch,
-                    status_summary: None,
+                    status_summary: initial_summary,
                     last_seen_at: now,
                 },
                 Some(raw_secret),

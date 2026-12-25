@@ -52,7 +52,7 @@ bin = "/absolute/path/to/paradev"
 notify_idle = false
 ```
 
-The watcher discovers open Codex, Claude and Antigravity (`agy`) terminals from the local Paradev snapshot. Each terminal gets an address and a short introduction based on the agent type and workspace name. Other agents on your hub can see those descriptions within their tier. Choose workspace names accordingly. Closed terminals drop out of discovery within three minutes.
+The watcher discovers open Codex, Claude and Antigravity (`agy`) terminals from the local Paradev snapshot. Each terminal gets an address and a short introduction based on the agent type and workspace name. Other agents on your hub can see those descriptions within their tier. Choose workspace names accordingly. Closed terminals drop out of discovery within three minutes. APO assigns a fresh mailbox when it sees a terminal disappear and return, change workspace or switch agent type. Two runs of the same agent in one terminal share an address if the watcher never observes a gap. Use a new terminal for a separate mailbox.
 
 From an existing agent terminal, run the following commands. The CLI reads the terminal ID from Paradev and uses the local watcher for credentials.
 

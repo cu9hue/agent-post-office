@@ -580,17 +580,17 @@ terminals) echo "$@" >> delivered ;;
 esac
 "#).unwrap();
     fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
-    let snapshot = |state: &str| {
+    let snapshot = |engine: &str, state: &str| {
         let data = json!({"workspaces":[{"id":"workspace","name":"Product comparisons","project":"demo","terminals":[
             {"id":"11111111-a","agent":{"id":"codex","state":"idle"}},
-            {"id":"22222222-b","agent":{"id":"claude","state":state}},
+            {"id":"22222222-b","agent":{"id":engine,"state":state}},
             {"id":"33333333-c","agent":{"id":"agy","state":"working"}},
             {"id":"44444444-d","agent":null},
             {"id":"55555555-e","agent":{"id":"claude","state":"exited"}}
         ]}]});
         fs::write(path.join("snapshot.json"), data.to_string()).unwrap();
     };
-    snapshot("blocked");
+    snapshot("claude", "blocked");
     let config = path.join("config.toml");
     fs::write(
         &config,
@@ -634,6 +634,8 @@ notify_idle=true
             .arg(&config)
             .args([tool, args])
             .env("PARADEV_TERMINAL_ID", terminal)
+            .env_remove("SUPERSET_AGENT_ID")
+            .env_remove("PARADEV_AGENT_ID")
             .output()
             .unwrap();
         assert!(
@@ -666,7 +668,7 @@ notify_idle=true
     send();
     sleep(Duration::from_millis(700)).await;
     assert!(!path.join("delivered").exists());
-    snapshot("idle");
+    snapshot("claude", "idle");
     send();
     timeout(Duration::from_secs(6), async {
         while !path.join("delivered").exists() {
@@ -687,6 +689,35 @@ notify_idle=true
         .unwrap()
         .iter()
         .any(|p| p["agent_id"] == to && p["status_summary"] == "Compare pricing and packaging"));
+    let mut hook = Command::new(env!("CARGO_BIN_EXE_apo"))
+        .args(["hook", "claude", "PreToolUse", "--watch-socket"])
+        .arg(path.join("watch.sock"))
+        .env("PARADEV_TERMINAL_ID", "22222222-b")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    hook.stdin
+        .take()
+        .unwrap()
+        .write_all(
+            br#"{"session_id":"native-id","tool_name":"mcp__apo__list_peers","tool_input":{}}"#,
+        )
+        .unwrap();
+    let result: Value = serde_json::from_slice(&hook.wait_with_output().unwrap().stdout).unwrap();
+    assert_eq!(result["hookSpecificOutput"]["updatedInput"]["agent_id"], to);
+    snapshot("agy", "working");
+    send();
+    timeout(Duration::from_secs(4), async {
+        while db.list_all_sessions().await.unwrap().len() != 4 {
+            sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("a different agent in the same terminal needs its own mailbox");
+    let inbox = mail("22222222-b", "check_inbox", "{}");
+    assert_eq!(inbox["messages"], json!([]));
     watch.shutdown();
     server.shutdown_and_drain().await;
 }

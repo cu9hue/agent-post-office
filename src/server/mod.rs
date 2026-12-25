@@ -880,6 +880,8 @@ pub struct UpsertSessionRequest {
     pub preferred_agent_id: Option<String>,
     #[serde(default)]
     pub refresh_only: bool,
+    #[serde(default)]
+    pub initial_summary: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -909,7 +911,7 @@ async fn post_host_session_upsert(
     let (sess, raw_secret) = plane
         .app
         .db
-        .upsert_session(
+        .upsert_session_with_summary(
             host,
             body.runtime,
             body.runtime_sess_id,
@@ -917,6 +919,8 @@ async fn post_host_session_upsert(
             body.git_branch,
             body.preferred_agent_id,
             body.refresh_only,
+            body.initial_summary
+                .map(|s| crate::policy::sanitize_display_name(&s, "")),
         )
         .await?;
     Ok(Json(UpsertSessionResponse {
