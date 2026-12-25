@@ -1,6 +1,7 @@
 pub mod client;
 pub mod install;
 pub mod notify;
+pub mod paradev;
 pub mod state;
 pub mod worker;
 
@@ -262,6 +263,16 @@ pub async fn start_watch_with_sse_idle_timeout(
         });
     }
 
+    if let Some(cfg) = config.paradev {
+        let mut done = shutdown_tx.subscribe();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = done.changed() => (),
+                _ = paradev::run(ctx, cfg) => (),
+            }
+        });
+    }
+
     Ok(RunningWatch {
         sock_path,
         state,
@@ -437,6 +448,14 @@ async fn dispatch_watch_rpc(ctx: &Arc<WatchContext>, req: Value) -> Value {
                     "cached": false,
                 }),
                 Err(e) => json!({ "ok": false, "error": e.to_string() }),
+            }
+        }
+
+        "paradev_session" if ctx.config.paradev.is_some() => {
+            let id = req.get("session_id").and_then(Value::as_str).unwrap_or("");
+            match ctx.state.get_cached_session("paradev", id) {
+                Ok(Some(s)) => json!({"agent_id":s.agent_id,"session_secret":s.session_secret}),
+                _ => json!({"error":"unregistered Paradev terminal"}),
             }
         }
 

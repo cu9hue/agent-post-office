@@ -16,7 +16,7 @@ CREATE TABLE IF NOT EXISTS hosts (
 CREATE TABLE IF NOT EXISTS sessions (
     agent_id            TEXT PRIMARY KEY,
     host_id             TEXT NOT NULL REFERENCES hosts(host_id),
-    runtime             TEXT NOT NULL,      -- 'claude' | 'antigravity' | 'headless' | 'grok'
+    runtime             TEXT NOT NULL,      -- 'claude' | 'antigravity' | 'headless' | 'paradev' | 'bot' | 'grok'
     runtime_sess_id     TEXT NOT NULL,
     session_secret_hash TEXT NOT NULL,
     tainted             INTEGER NOT NULL DEFAULT 0,   -- sticky on privileged_ops

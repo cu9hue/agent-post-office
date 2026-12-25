@@ -272,6 +272,16 @@ impl WatchState {
         Ok(())
     }
 
+    /// Latch only the delivery observed before sending the terminal notice.
+    pub(super) fn mark_paradev_notice(&self, terminal_id: &str, seq: i64) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE watch_sessions SET last_nudged_seq = MAX(last_nudged_seq, ?1)
+             WHERE runtime = 'paradev' AND runtime_sess_id = ?2",
+            params![seq, terminal_id],
+        )?;
+        Ok(())
+    }
+
     /// Atomic `check_and_latch` per `(runtime, runtime_sess_id)`.
     /// Returns ONLY static unread counts and watermark state (zero peer text).
     pub fn check_and_latch(

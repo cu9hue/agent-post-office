@@ -200,6 +200,7 @@ async fn claude_and_antigravity_hook_contracts_live() {
             webhook_url: String::new(),
             allow_private_webhook_ips: false,
         },
+        paradev: None,
         headless_workers: Vec::new(),
     };
     let _watch = start_watch(host_cfg).await.unwrap();
@@ -865,6 +866,7 @@ async fn headless_worker_env_registers_configured_agent_id() {
             webhook_url: String::new(),
             allow_private_webhook_ips: false,
         },
+        paradev: None,
         headless_workers: Vec::new(),
     };
     let _watch = start_watch(host_cfg).await.unwrap();
@@ -982,6 +984,7 @@ async fn watch_sse_idle_timeout_reconnects_after_stalled_stream() {
             webhook_url: String::new(),
             allow_private_webhook_ips: false,
         },
+        paradev: None,
         headless_workers: Vec::new(),
     };
 
@@ -1086,6 +1089,7 @@ async fn headless_worker_startup_heartbeat_and_repeat_wake_reuse() {
             webhook_url: String::new(),
             allow_private_webhook_ips: false,
         },
+        paradev: None,
         headless_workers: vec![worker_cfg.clone()],
     };
     let _watch = start_watch(host_cfg).await.unwrap();
@@ -1219,6 +1223,7 @@ async fn readable_repo_agent_ids_dot_apo_agent_pinning_and_conflict_fallback() {
             webhook_url: String::new(),
             allow_private_webhook_ips: false,
         },
+        paradev: None,
         headless_workers: Vec::new(),
     };
     let _watch = start_watch(host_cfg).await.unwrap();

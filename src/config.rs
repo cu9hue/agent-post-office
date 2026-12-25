@@ -49,6 +49,15 @@ pub struct HostConfig {
     pub notifications: NotificationsConfig,
     #[serde(default)]
     pub headless_workers: Vec<HeadlessWorkerConfig>,
+    #[serde(default)]
+    pub paradev: Option<ParadevConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParadevConfig {
+    pub bin: String,
+    #[serde(default)]
+    pub notify_idle: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

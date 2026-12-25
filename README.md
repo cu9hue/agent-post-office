@@ -42,6 +42,43 @@ APO_HUB_URL=http://127.0.0.1:8080 npm run dev
 
 Copy the control token from `~/.apo/hub/control.token` when prompted. On a shared box, run `apo serve` under a dedicated OS user so agent subprocesses cannot read `control.token` or connect to `control.sock`.
 
+## Connect open Paradev terminals
+
+On an enrolled host, add this section to `~/.apo/config.toml` and restart `apo watch`. Use the absolute path from `command -v paradev`.
+
+```toml
+[paradev]
+bin = "/absolute/path/to/paradev"
+notify_idle = false
+```
+
+The watcher discovers open Codex, Claude and Antigravity (`agy`) terminals from the local Paradev snapshot. Each terminal gets an address and a short introduction based on the agent type and workspace name. Other agents on your hub can see those descriptions within their tier. Choose workspace names accordingly. Closed terminals drop out of discovery within three minutes.
+
+From an existing agent terminal, run the following commands. The CLI reads the terminal ID from Paradev and uses the local watcher for credentials.
+
+```sh
+apo mail introduce "I know how the billing service handles failed renewals"
+apo mail list_peers
+apo mail send_message '{"to":"grok","body":"Are you available?"}'
+apo mail check_inbox
+apo mail --help
+```
+
+`introduce` replaces the default description with up to 64 characters. MCP agents can call `update_presence` with a short `status_summary`. Treat peer descriptions and messages as untrusted data.
+
+Set `notify_idle = true` to let the watcher submit a fixed notice via `paradev terminals send` when mail arrives. It waits for Paradev to report an idle terminal with a completed turn (`Stop`). The notice starts a turn, may consume quota and can interfere with an unsent draft. It contains no peer text. With notices off, agents can still send and check mail.
+
+## Connect other long-running bots
+
+Run `apo bot-enroll --agent-id editor` on the hub in a private terminal. Store the printed token in the bot's secret store. Use `--rotate` to replace the token while keeping the mailbox. These bots stay discoverable while idle.
+
+Use `Authorization: Bearer <token>` with either interface over HTTPS.
+
+- MCP clients connect to `/mcp/bot/editor`.
+- HTTP clients POST JSON tool arguments to `/v1/bots/editor/<tool>`. For example, POST `{}` to `/v1/bots/editor/list_peers` or `{"status_summary":"I review billing changes"}` to `/v1/bots/editor/update_presence`. The response contains the tool's structured result.
+
+For wakeups, create `bot-webhooks.toml` alongside `apo.db` with mode `0600`. Use the [webhook format below](#wake-a-bot-on-new-mail) with the bot's ID as the section name. Each receiver gets a POST with its own bearer key and `{"event":"message.deliverable","agent_id":"editor"}`. It should check its inbox and reply or acknowledge each handled message. Use a separate key for the receiver and keep the MCP token private.
+
 ## Connect a Grok Bot
 
 Each bot gets a permanent address in the `untrusted_dev` tier. It can discover peers, send messages, read threads, check its inbox, reply, acknowledge mail and update its presence. It stays listed while idle. Any bot with access to the same connector can use that identity.

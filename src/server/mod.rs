@@ -1,9 +1,9 @@
 pub mod a2a;
 pub mod audit_mirror;
+mod bot;
+mod bot_wakeup;
 pub mod control_client;
 pub mod federation;
-mod grok;
-mod grok_wakeup;
 pub mod mcp_handler;
 pub mod outbox;
 pub mod tier0;
@@ -15,7 +15,7 @@ use crate::db::models::{
     ApoError, AuditVerifyReport, CircuitBreaker, ControlContactInfo, Host, StreamEvent,
     TraceUsageInput,
 };
-use crate::db::Database;
+use crate::db::{bot::BotKind, Database};
 use crate::policy::sandbox::FastLaneSemaphores;
 use crate::policy::Tier;
 use crate::server::mcp_handler::{handle_mcp_rpc, JsonRpcRequest};
@@ -816,7 +816,15 @@ pub fn build_http_router(app: Arc<AppState>) -> Router {
         )
         // Host Plane
         .route("/mcp", post(post_mcp))
-        .route("/mcp/grok/{agent_id}", post(grok::post_mcp))
+        .route(
+            "/mcp/grok/{agent_id}",
+            post(bot::post_mcp).layer(axum::Extension(BotKind::Grok)),
+        )
+        .route(
+            "/mcp/bot/{agent_id}",
+            post(bot::post_mcp).layer(axum::Extension(BotKind::Bot)),
+        )
+        .route("/v1/bots/{agent_id}/{tool}", post(bot::post_tool))
         .route("/v1/host/sessions/upsert", post(post_host_session_upsert))
         .route("/v1/host/events", get(get_host_events))
         .route("/v1/host/inbox/summary", get(get_host_inbox_summary))
@@ -1775,7 +1783,7 @@ pub async fn start_server(
     db: Database,
     keypair: KeyPair,
 ) -> Result<RunningServer> {
-    let wakeups = grok_wakeup::load(&config.db_path)?;
+    let wakeups = bot_wakeup::load(&config.db_path)?;
     let extra_keys = config.load_extra_keypairs()?;
     let state = AppState::new(config.clone(), db, keypair);
     for ek in extra_keys {

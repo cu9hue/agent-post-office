@@ -1,5 +1,6 @@
 use super::audit_mirror::{build_ssrf_safe_http_client, validate_mirror_webhook_url};
 use super::AppState;
+use crate::db::bot::BotKind;
 use crate::policy::validate_agent_id;
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
@@ -14,36 +15,45 @@ struct Config {
 }
 
 pub(super) struct Wakeup {
+    kind: BotKind,
     agent_id: String,
     url: url::Url,
     key: String,
 }
 
 pub(super) fn load(db_path: &str) -> Result<Vec<Wakeup>> {
-    let path = Path::new(db_path).with_file_name("grok-webhooks.toml");
+    let mut wakeups = load_for(db_path, BotKind::Grok)?;
+    wakeups.extend(load_for(db_path, BotKind::Bot)?);
+    Ok(wakeups)
+}
+
+fn load_for(db_path: &str, kind: BotKind) -> Result<Vec<Wakeup>> {
+    let filename = format!("{}-webhooks.toml", kind.runtime());
+    let path = Path::new(db_path).with_file_name(&filename);
     let file = match std::fs::File::open(&path) {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
-        Err(err) => return Err(err).context("open grok-webhooks.toml"),
+        Err(err) => return Err(err).with_context(|| format!("open {filename}")),
     };
     use std::os::unix::fs::PermissionsExt;
     if file.metadata()?.permissions().mode() & 0o077 != 0 {
-        bail!("grok-webhooks.toml must be private (chmod 600)");
+        bail!("{filename} must be private (chmod 600)");
     }
     let raw = std::io::read_to_string(file)?;
     // TOML parse errors include the input line, which can contain the bearer key.
     let configs: BTreeMap<String, Config> =
-        toml::from_str(&raw).map_err(|_| anyhow::anyhow!("invalid grok-webhooks.toml"))?;
+        toml::from_str(&raw).map_err(|_| anyhow::anyhow!("invalid {filename}"))?;
     configs
         .into_iter()
         .map(|(agent_id, config)| {
             validate_agent_id(&agent_id)?;
             if config.key.is_empty() || !config.key.bytes().all(|b| b.is_ascii_graphic()) {
-                bail!("invalid Grok webhook key for {agent_id}");
+                bail!("invalid bot webhook key for {agent_id}");
             }
             let url = validate_mirror_webhook_url(&config.url)
-                .map_err(|_| anyhow::anyhow!("invalid Grok webhook URL for {agent_id}"))?;
+                .map_err(|_| anyhow::anyhow!("invalid bot webhook URL for {agent_id}"))?;
             Ok(Wakeup {
+                kind,
                 agent_id,
                 url,
                 key: config.key,
@@ -90,19 +100,19 @@ impl Wakeup {
             // but only check_inbox can lease mail.
             let seq = app
                 .db
-                .grok_wakeup_seq(self.agent_id.clone(), app.config.owner.clone())
+                .bot_wakeup_seq(self.kind, self.agent_id.clone(), app.config.owner.clone())
                 .await;
             match seq {
                 Ok(Some(seq)) if delivered != Some(seq) => {
                     if self.deliver(app).await.is_err() {
-                        tracing::warn!(agent_id=%self.agent_id,"Grok webhook failed, retrying in {delay}s");
+                        tracing::warn!(agent_id=%self.agent_id,"Bot webhook failed, retrying in {delay}s");
                         tokio::time::sleep(Duration::from_secs(delay)).await;
                         delay = (delay * 2).min(300);
                         continue;
                     }
                     delivered = Some(seq);
                 }
-                Err(_) => tracing::warn!(agent_id=%self.agent_id,"Grok inbox check failed"),
+                Err(_) => tracing::warn!(agent_id=%self.agent_id,"Bot inbox check failed"),
                 _ => (),
             }
             delay = 2;

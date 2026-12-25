@@ -1,4 +1,5 @@
 pub mod audit;
+pub mod bot;
 pub mod grok;
 pub mod models;
 pub mod phase2;
@@ -374,10 +375,10 @@ impl Database {
                 "runtime_sess_id is required".to_string(),
             ));
         }
-        // Item 1: Strictly allowlist runtime to claude | antigravity | headless.
-        if !matches!(runtime.as_str(), "claude" | "antigravity" | "headless") {
+        // Bot sessions require separate operator enrollment.
+        if !matches!(runtime.as_str(), "claude" | "antigravity" | "headless" | "paradev") {
             return Err(ApoError::BadRequest(format!(
-                "invalid runtime '{}': must be 'claude', 'antigravity', or 'headless'",
+                "invalid runtime '{}': must be 'claude', 'antigravity', 'headless', or 'paradev'",
                 runtime
             )));
         }
@@ -626,6 +627,8 @@ impl Database {
         let now_dt = Utc::now();
         let now = format_utc_rfc3339(now_dt);
         let cutoff = format_utc_rfc3339(now_dt - Duration::minutes(active_window_mins));
+        // Terminal discovery refreshes every minute. Retire closed terminals quickly.
+        let terminal_cutoff = format_utc_rfc3339(now_dt - Duration::minutes(3));
         self.read(move |conn| {
             let sql = match caller_tier {
                 Tier::UntrustedDev => {
@@ -633,7 +636,8 @@ impl Database {
                             s.tainted, s.cwd, s.git_branch, s.status_summary, s.last_seen_at
                      FROM sessions s
                      JOIN hosts h ON h.host_id = s.host_id
-                     WHERE (s.last_seen_at >= ?1 OR s.runtime = 'grok')
+                     WHERE (s.last_seen_at >= ?1 OR s.runtime IN ('bot', 'grok'))
+                       AND (s.runtime != 'paradev' OR s.last_seen_at >= ?3)
                        AND h.revoked_at IS NULL
                        AND (h.expires_at IS NULL OR h.expires_at > ?2)
                        AND h.tier = 'untrusted_dev'
@@ -644,14 +648,15 @@ impl Database {
                             s.tainted, s.cwd, s.git_branch, s.status_summary, s.last_seen_at
                      FROM sessions s
                      JOIN hosts h ON h.host_id = s.host_id
-                     WHERE (s.last_seen_at >= ?1 OR s.runtime = 'grok')
+                     WHERE (s.last_seen_at >= ?1 OR s.runtime IN ('bot', 'grok'))
+                       AND (s.runtime != 'paradev' OR s.last_seen_at >= ?3)
                        AND h.revoked_at IS NULL
                        AND (h.expires_at IS NULL OR h.expires_at > ?2)
                      ORDER BY s.last_seen_at DESC"
                 }
             };
             let mut stmt = conn.prepare(sql)?;
-            let rows = stmt.query_map(params![cutoff, now], |r| {
+            let rows = stmt.query_map(params![cutoff, now, terminal_cutoff], |r| {
                 let agent_id: String = r.get(0)?;
                 let peer_tier: String = r.get(3)?;
                 let peer_tainted = r.get::<_, i64>(5)? != 0;
