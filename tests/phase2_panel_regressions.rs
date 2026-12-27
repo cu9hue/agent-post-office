@@ -702,6 +702,15 @@ async fn panel_e2e_from_card_auth_fast_lane_retry_reply_release_synthetic_sender
         hop_count: 0,
         ttl_seconds: Some(300),
     };
+    // A malformed revocation edit must not leave the cached allowlist active.
+    std::fs::write(bob_dir.join("contacts.yaml"), "contacts: [").unwrap();
+    let unavailable = send_to_bob(&flaky_fl, &bob_kp_old.pubkey_fingerprint())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unavailable.status().as_u16(), 503);
+    bob_contacts.save(&bob_dir.join("contacts.yaml")).unwrap();
+
     let r_fail = send_to_bob(&flaky_fl, &bob_kp_old.pubkey_fingerprint())
         .send()
         .await
@@ -757,6 +766,18 @@ async fn panel_e2e_from_card_auth_fast_lane_retry_reply_release_synthetic_sender
         .await
         .unwrap();
     let human_reply_msg_id = apr_out["reply_message_id"].as_str().unwrap().to_string();
+
+    // Legacy databases may contain sessions created before synthetic names were reserved.
+    let (legacy, _) = bob_srv
+        .state
+        .db
+        .enroll_host_sync("legacy", Tier::UntrustedDev, None, "bob")
+        .unwrap();
+    Connection::open(bob_dir.join("apo.db")).unwrap().execute(
+        "INSERT INTO sessions (agent_id, host_id, runtime, runtime_sess_id, session_secret_hash, last_seen_at)
+         VALUES ('human', ?1, 'claude', 'legacy', 'unused', ?2)",
+        [legacy.host_id, format_utc_rfc3339(Utc::now())],
+    ).unwrap();
 
     // Alice sends a follow-up referencing Bob's `human@bob` outbound reply ID!
     let followup_env = FederationEnvelope {
@@ -977,20 +998,16 @@ async fn panel_e2e_from_card_auth_fast_lane_retry_reply_release_synthetic_sender
         .unwrap();
 
     // Legitimate recipient WITH valid fence_token succeeds AND auto-acks leased parent to `completed`!
-    let ok_reply = mcp_call(
-        &client,
-        &alice_base,
-        &alice_ops_tok,
-        "reply_message",
-        json!({
-            "agent_id": ops_sess.agent_id,
-            "session_secret": ops_secret,
-            "in_reply_to": inbound_reply_id,
-            "fence_token": inbound_fence,
-            "body": "Authorized drafted reply"
-        }),
-    )
-    .await;
+    let mut args = json!({
+        "agent_id": ops_sess.agent_id,
+        "session_secret": ops_secret,
+        "in_reply_to": inbound_reply_id,
+        "fence_token": inbound_fence,
+        "client_msg_id": "reply1",
+        "body": "Authorized drafted reply"
+    });
+    let reply = |args| mcp_call(&client, &alice_base, &alice_ops_tok, "reply_message", args);
+    let ok_reply = reply(args.clone()).await;
     assert!(ok_reply.get("error").is_none(), "ok_reply: {}", ok_reply);
     assert_eq!(
         ok_reply["result"]["structuredContent"]["state"],
@@ -1006,6 +1023,15 @@ async fn panel_e2e_from_card_auth_fast_lane_retry_reply_release_synthetic_sender
     assert_eq!(
         parent_trace.state.state, "completed",
         "leased parent must be auto-acked to completed on reply_release"
+    );
+    let replay = reply(args.clone()).await;
+    assert_eq!(replay["result"]["structuredContent"]["was_duplicate"], true);
+    args["client_msg_id"] = json!("reply2");
+    assert!(reply(args.clone()).await.get("error").is_some());
+    args.as_object_mut().unwrap().remove("fence_token");
+    assert_eq!(
+        reply(args).await["result"]["structuredContent"]["state"],
+        "pending_approval"
     );
 
     // Blocker #13: graceful shutdown_and_drain completes cleanly
@@ -1146,4 +1172,193 @@ async fn panel_tier0_halt_and_pin_lockout() {
     assert_eq!(locked.status().as_u16(), 429);
 
     srv.shutdown_and_drain().await;
+}
+
+fn fast_lane_request() -> FederationEnvelope {
+    serde_json::from_value(json!({
+        "protocol_version": "1", "remote_msg_id": "retry1",
+        "from_addr": "ops@bob", "to_addr": "inbox@alice",
+        "kind": "fast_lane_request", "handler_name": "check",
+        "structured_params": {"target": "a"}
+    }))
+    .unwrap()
+}
+
+async fn claim_fast_lane(
+    db: &Database,
+    envelope: FederationEnvelope,
+) -> Result<apo::db::models::FederationInboundResult, ApoError> {
+    db.ingest_federation_inbound(
+        "alice".into(),
+        "bob".into(),
+        ContactEntry::default(),
+        envelope,
+        true,
+        Some(60),
+        BrokerLimits::default(),
+        3600,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn fast_lane_retry_respects_halts_and_original_request() {
+    let tmp = TempDir::new().unwrap();
+    let db = Database::open(&tmp.path().join("apo.db")).unwrap();
+    let first = claim_fast_lane(&db, fast_lane_request()).await.unwrap();
+    db.fail_fast_lane_execution(
+        first.task_id.clone(),
+        first.execution_fence.unwrap(),
+        "retry".into(),
+        true,
+    )
+    .await
+    .unwrap();
+
+    let mut changed = fast_lane_request();
+    changed.structured_params = Some(json!({"target": "b"}));
+    assert!(matches!(
+        claim_fast_lane(&db, changed).await,
+        Err(ApoError::Conflict(_))
+    ));
+    let mut changed = fast_lane_request();
+    changed.handler_name = Some("other".into());
+    assert!(matches!(
+        claim_fast_lane(&db, changed).await,
+        Err(ApoError::Conflict(_))
+    ));
+
+    for scope in ["global", "contact:bob"] {
+        db.set_halt(scope.into(), "pause".into(), "alice".into())
+            .await
+            .unwrap();
+        assert!(matches!(
+            claim_fast_lane(&db, fast_lane_request()).await,
+            Err(ApoError::Halted { .. })
+        ));
+        db.remove_halt(scope.into(), "alice".into()).await.unwrap();
+    }
+
+    let retry = claim_fast_lane(&db, fast_lane_request()).await.unwrap();
+    assert_eq!(first.task_id, retry.task_id);
+    assert!(!retry.duplicate);
+}
+
+#[tokio::test]
+async fn fast_lane_stale_worker_cannot_finish_or_publish() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("apo.db");
+    let db = Database::open(&path).unwrap();
+    let first = claim_fast_lane(&db, fast_lane_request()).await.unwrap();
+    let conn = Connection::open(&path).unwrap();
+    let stale = first.execution_fence.unwrap();
+    conn.execute(
+        "UPDATE message_state SET lease_until = '2000-01-01T00:00:00Z' WHERE message_id = ?1",
+        [&first.task_id],
+    )
+    .unwrap();
+    let complete = |fence| {
+        db.complete_fast_lane_execution(
+            "alice".into(),
+            first.task_id.clone(),
+            fence,
+            json!({}),
+            3600,
+        )
+    };
+    let fail =
+        || db.fail_fast_lane_execution(first.task_id.clone(), stale.clone(), "error".into(), false);
+    assert!(matches!(
+        complete(stale.clone()).await,
+        Err(ApoError::Conflict(_))
+    ));
+    assert!(matches!(fail().await, Err(ApoError::Conflict(_))));
+    let retry = claim_fast_lane(&db, fast_lane_request()).await.unwrap();
+    assert!(!retry.duplicate);
+    assert!(matches!(
+        complete(stale.clone()).await,
+        Err(ApoError::Conflict(_))
+    ));
+    assert!(matches!(fail().await, Err(ApoError::Conflict(_))));
+    let outbox_count = || {
+        conn.query_row("SELECT count(*) FROM outbox", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    assert_eq!(outbox_count(), 0);
+    let current = retry.execution_fence.unwrap();
+    complete(current.clone()).await.unwrap();
+    assert!(matches!(
+        complete(current).await,
+        Err(ApoError::Conflict(_))
+    ));
+    assert_eq!(outbox_count(), 1);
+}
+
+#[tokio::test]
+async fn fast_lane_message_expiry_prevents_publication_even_with_live_lease() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("apo.db");
+    let db = Database::open(&path).unwrap();
+    let claim = claim_fast_lane(&db, fast_lane_request()).await.unwrap();
+    let conn = Connection::open(&path).unwrap();
+    conn.execute(
+        "UPDATE message_state SET expires_at = '2000-01-01T00:00:00Z' WHERE message_id = ?1",
+        [&claim.task_id],
+    )
+    .unwrap();
+    let result = db
+        .complete_fast_lane_execution(
+            "alice".into(),
+            claim.task_id,
+            claim.execution_fence.unwrap(),
+            json!({}),
+            3600,
+        )
+        .await;
+    assert!(matches!(result, Err(ApoError::Conflict(_))));
+    let count: i64 = conn
+        .query_row("SELECT count(*) FROM outbox", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn outbox_defers_unreadable_contacts_until_valid_removal() {
+    use apo::server::{outbox::process_due_outbox_batch, AppState};
+
+    let tmp = TempDir::new().unwrap();
+    let config = make_hub_config(tmp.path(), "alice", "post.alice.ts.net", "token");
+    let path = tmp.path().join("apo.db");
+    let db = Database::open(&path).unwrap();
+    let claim = claim_fast_lane(&db, fast_lane_request()).await.unwrap();
+    db.complete_fast_lane_execution(
+        "alice".into(),
+        claim.task_id,
+        claim.execution_fence.unwrap(),
+        json!({}),
+        3600,
+    )
+    .await
+    .unwrap();
+    let app = AppState::new(config, db, KeyPair::generate());
+    let contacts = tmp.path().join("contacts.yaml");
+    std::fs::write(&contacts, "contacts: [").unwrap();
+    let conn = Connection::open(&path).unwrap();
+    // Repeating the dispatch with unchanged metadata must not hit an empty cache entry.
+    for _ in 0..2 {
+        process_due_outbox_batch(&app).await;
+        let rows = app.db.list_outbox(None, None, None).await.unwrap();
+        assert_eq!(rows[0].status, "pending");
+        assert_eq!(rows[0].attempt, 0);
+        assert!(rows[0].locked_until.is_none());
+        conn.execute(
+            "UPDATE outbox SET next_retry_at = '2000-01-01T00:00:00Z'",
+            [],
+        )
+        .unwrap();
+    }
+    std::fs::write(&contacts, "contacts: {}").unwrap();
+    process_due_outbox_batch(&app).await;
+    let rows = app.db.list_outbox(None, None, None).await.unwrap();
+    assert_eq!(rows[0].dlq_reason.as_deref(), Some("contact_not_found"));
 }

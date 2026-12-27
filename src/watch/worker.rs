@@ -1,14 +1,16 @@
+use super::state::WatchState;
 use crate::config::{expand_tilde, HeadlessWorkerConfig};
 use anyhow::{anyhow, Context, Result};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::os::unix::io::AsRawFd;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Exclusive non-blocking `flock` guard. Releases the lock on Drop.
+/// Exclusive non-blocking `flock`. Closing the last copy releases the lock.
 pub struct FlockGuard {
     file: File,
 }
@@ -40,10 +42,9 @@ impl FlockGuard {
             }
         }
     }
-}
-
-impl Drop for FlockGuard {
-    fn drop(&mut self) {
+    // Release inherited copies in background descendants only after the
+    // foreground worker exits. Dropping a failed waiter must not unlock it.
+    fn unlock(self) {
         unsafe {
             let _ = libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
         }
@@ -72,6 +73,13 @@ pub fn try_wake_worker_with_hook<F>(worker: &HeadlessWorkerConfig, on_exit: F) -
 where
     F: FnOnce() + Send + 'static,
 {
+    wake_worker(worker, move |_| on_exit())
+}
+
+fn wake_worker<F>(worker: &HeadlessWorkerConfig, on_exit: F) -> Result<bool>
+where
+    F: FnOnce(std::io::Result<ExitStatus>) + Send + 'static,
+{
     if worker.command.is_empty() {
         return Err(anyhow!(
             "headless worker '{}' has empty command",
@@ -89,7 +97,20 @@ where
     };
 
     let cwd = expand_tilde(&worker.cwd);
-    let mut child = Command::new(&worker.command[0])
+    let lock_fd = guard.file.as_raw_fd();
+    let mut command = Command::new(&worker.command[0]);
+    // Keep the workspace locked if the watcher dies. Change only this child's
+    // copy, so concurrent spawns cannot inherit it or the daemon lock.
+    // SAFETY: guard stays live through spawn and fcntl is async-signal-safe.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(lock_fd, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command
         .args(&worker.command[1..])
         .env(APO_HEADLESS_WORKER_ID_ENV, &worker.agent_id)
         .env(APO_PREFERRED_AGENT_ID_ENV, &worker.agent_id)
@@ -101,12 +122,17 @@ where
     std::thread::Builder::new()
         .name(format!("apo-worker-{}", agent_id))
         .spawn(move || {
-            match child.wait() {
+            let result = child.wait();
+            match &result {
                 Ok(status) => tracing::info!("headless worker '{}' exited: {}", agent_id, status),
                 Err(e) => tracing::warn!("headless worker '{}' wait error: {}", agent_id, e),
             }
-            drop(guard); // release flock BEFORE firing on_exit follow-up wake
-            on_exit();
+            if result.is_ok() {
+                guard.unlock();
+            } else {
+                drop(guard);
+            }
+            on_exit(result);
         })?;
 
     Ok(true)
@@ -129,6 +155,7 @@ struct WorkerSlot {
 /// - Debounce is bounded by a max-wait deadline (`debounce_ms * 3`) so continuous traffic never starves execution.
 #[derive(Clone)]
 pub struct WorkerScheduler {
+    state: Option<WatchState>,
     workers: Arc<HashMap<String, HeadlessWorkerConfig>>,
     slots: Arc<Mutex<HashMap<String, WorkerSlot>>>,
 }
@@ -140,9 +167,15 @@ impl WorkerScheduler {
             map.insert(w.agent_id.clone(), w);
         }
         Self {
+            state: None,
             workers: Arc::new(map),
             slots: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn with_state(mut self, state: WatchState) -> Self {
+        self.state = Some(state);
+        self
     }
 
     pub fn is_headless_worker(&self, agent_id: &str) -> bool {
@@ -156,7 +189,8 @@ impl WorkerScheduler {
         };
 
         let now = Instant::now();
-        let max_wait = Duration::from_millis(cfg.debounce_ms.saturating_mul(3).max(cfg.debounce_ms));
+        let max_wait =
+            Duration::from_millis(cfg.debounce_ms.saturating_mul(3).max(cfg.debounce_ms));
         let debounce = Duration::from_millis(cfg.debounce_ms);
 
         let (gen_id, sleep_dur, already_running) = {
@@ -182,7 +216,6 @@ impl WorkerScheduler {
 
         let scheduler = self.clone();
         let id = agent_id.to_string();
-        let handle = tokio::runtime::Handle::current();
         tokio::spawn(async move {
             if !sleep_dur.is_zero() {
                 tokio::time::sleep(sleep_dur).await;
@@ -204,80 +237,97 @@ impl WorkerScheduler {
             };
 
             if should_launch {
-                scheduler.launch_worker(cfg, handle).await;
+                scheduler.launch_worker(cfg).await;
             }
         });
     }
 
-    async fn launch_worker(&self, cfg: HeadlessWorkerConfig, handle: tokio::runtime::Handle) {
-        let scheduler = self.clone();
-        let id = cfg.agent_id.clone();
-        let res = tokio::task::spawn_blocking(move || {
-            let sched_exit = scheduler.clone();
-            let id_exit = id.clone();
-            let handle_exit = handle.clone();
-            let retry_delay_ms = cfg.debounce_ms.max(500);
-            let launched = try_wake_worker_with_hook(&cfg, move || {
-                let needs_rewake = {
-                    let mut map = sched_exit.slots.lock().unwrap();
-                    let slot = map.entry(id_exit.clone()).or_default();
-                    slot.running = false;
-                    let dirty = slot.dirty;
-                    slot.dirty = false;
-                    dirty
-                };
-                if needs_rewake {
-                    let sched_next = sched_exit.clone();
-                    let id_next = id_exit.clone();
-                    handle_exit.spawn(async move {
-                        sched_next.schedule_wake(&id_next);
-                    });
-                }
-            });
-            match launched {
-                Ok(true) => Ok(()),
-                Ok(false) => {
-                    // Item 5: External process held flock; clear flags, drop mutex, and spawn a delayed retry!
-                    {
-                        let mut map = scheduler.slots.lock().unwrap();
-                        let slot = map.entry(id.clone()).or_default();
-                        slot.running = false;
-                        slot.dirty = false;
-                    }
-                    let sched_retry = scheduler.clone();
-                    let id_retry = id.clone();
-                    handle.spawn(async move {
-                        tokio::time::sleep(Duration::from_millis(retry_delay_ms)).await;
-                        sched_retry.schedule_wake(&id_retry);
-                    });
-                    Ok(())
-                }
+    async fn launch_worker(&self, cfg: HeadlessWorkerConfig) {
+        let id = &cfg.agent_id;
+        let mut failures = 0;
+        let mut delay = Duration::from_millis(cfg.debounce_ms.clamp(500, 10_000));
+        let mut retry = false;
+        loop {
+            match Self::run_once(cfg.clone(), if retry { self.state.clone() } else { None }).await {
+                Ok(true) => break,
+                // A surviving worker may legitimately hold the lock for a long time.
+                Ok(false) => {}
                 Err(e) => {
-                    // Item 5: Also re-schedule if `slot.dirty` became true while spawn failed.
-                    let was_dirty = {
-                        let mut map = scheduler.slots.lock().unwrap();
-                        let slot = map.entry(id.clone()).or_default();
-                        slot.running = false;
-                        let dirty = slot.dirty;
-                        slot.dirty = false;
-                        dirty
-                    };
-                    if was_dirty {
-                        let sched_retry = scheduler.clone();
-                        let id_retry = id.clone();
-                        handle.spawn(async move {
-                            tokio::time::sleep(Duration::from_millis(retry_delay_ms)).await;
-                            sched_retry.schedule_wake(&id_retry);
-                        });
+                    failures += 1;
+                    tracing::warn!(
+                        "headless worker '{}' attempt {} failed: {:#}",
+                        id,
+                        failures,
+                        e
+                    );
+                    if failures >= 3 {
+                        break;
                     }
-                    Err(e)
                 }
             }
-        })
-        .await;
 
-        if let Ok(Err(e)) = res {
-            tracing::warn!("failed waking headless worker: {}", e);
+            // Keep the slot running through backoff so arrivals share one retry.
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(10));
+            retry = true;
+            let mut slots = self.slots.lock().unwrap();
+            if std::mem::take(&mut slots.get_mut(id).unwrap().dirty) {
+                failures = 0;
+            }
         }
+
+        let dirty = {
+            let mut slots = self.slots.lock().unwrap();
+            let slot = slots.get_mut(id).unwrap();
+            slot.running = false;
+            std::mem::take(&mut slot.dirty)
+        };
+        if dirty {
+            self.schedule_wake(id);
+        }
+    }
+
+    /// Returns false only for lock contention. Wait asynchronously so a long
+    /// worker cannot keep the watcher's blocking pool alive at shutdown.
+    async fn run_once(cfg: HeadlessWorkerConfig, state: Option<WatchState>) -> Result<bool> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let launched = tokio::task::spawn_blocking(move || {
+            if let Some(state) = state {
+                if !state.has_unread(&cfg.agent_id)? {
+                    return Ok(None);
+                }
+            }
+            wake_worker(&cfg, move |result| {
+                let _ = tx.send(result);
+            })
+            .map(Some)
+        })
+        .await??;
+        match launched {
+            None => Ok(true),
+            Some(false) => Ok(false),
+            Some(true) => {
+                let status = rx.await??;
+                anyhow::ensure!(status.success(), "{status}");
+                Ok(true)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_waiter_before_exit_keeps_inherited_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker.lock");
+        let guard = FlockGuard::try_acquire(&path).unwrap().unwrap();
+        let child_copy = guard.file.try_clone().unwrap();
+        drop(guard);
+        assert!(FlockGuard::try_acquire(&path).unwrap().is_none());
+        drop(child_copy);
+        assert!(FlockGuard::try_acquire(&path).unwrap().is_some());
     }
 }

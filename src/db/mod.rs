@@ -5,6 +5,7 @@ pub mod models;
 pub mod phase2;
 pub mod phase3;
 pub mod schema;
+pub(crate) mod work;
 
 use crate::config::BrokerLimits;
 use crate::crypto::{
@@ -27,6 +28,8 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, RwLock};
 use tokio::sync::broadcast;
+
+pub(crate) const REPLAY_PAGE_SIZE: usize = 256;
 
 type WriteJob = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
 
@@ -412,7 +415,7 @@ impl Database {
         }
         if let Some(ref pref) = preferred_agent_id {
             if !pref.is_empty() {
-                validate_agent_id(pref)?;
+                crate::policy::validate_mailbox_id(pref)?;
             }
         }
         self.write_tx(move |conn| {
@@ -445,6 +448,7 @@ impl Database {
                 .optional()?;
 
             if let Some(mut sess) = existing {
+                crate::policy::validate_mailbox_id(&sess.agent_id)?;
                 let raw_secret = if refresh_only {
                     conn.execute(
                         "UPDATE sessions
@@ -574,6 +578,9 @@ impl Database {
         agent_id: &str,
         raw_secret: &str,
     ) -> Result<Option<(Session, Host)>, ApoError> {
+        if crate::policy::is_reserved_agent_id(agent_id) {
+            return Ok(None);
+        }
         let host_id = host_id.to_string();
         let agent_id = agent_id.to_string();
         let secret_hash = sha256_hex(raw_secret.as_bytes());
@@ -659,33 +666,26 @@ impl Database {
         // Allow missed one-minute heartbeats before hiding a terminal from peers.
         let terminal_cutoff = format_utc_rfc3339(now_dt - Duration::minutes(3));
         self.read(move |conn| {
-            let sql = match caller_tier {
-                Tier::UntrustedDev => {
-                    "SELECT s.agent_id, s.host_id, h.machine_label, h.tier, s.runtime,
-                            s.tainted, s.cwd, s.git_branch, s.status_summary, s.last_seen_at
-                     FROM sessions s
-                     JOIN hosts h ON h.host_id = s.host_id
-                     WHERE (s.last_seen_at >= ?1 OR s.runtime IN ('bot', 'grok'))
-                       AND (s.runtime != 'paradev' OR s.last_seen_at >= ?3)
-                       AND h.revoked_at IS NULL
-                       AND (h.expires_at IS NULL OR h.expires_at > ?2)
-                       AND h.tier = 'untrusted_dev'
-                     ORDER BY s.last_seen_at DESC"
-                }
-                Tier::PrivilegedOps => {
-                    "SELECT s.agent_id, s.host_id, h.machine_label, h.tier, s.runtime,
-                            s.tainted, s.cwd, s.git_branch, s.status_summary, s.last_seen_at
-                     FROM sessions s
-                     JOIN hosts h ON h.host_id = s.host_id
-                     WHERE (s.last_seen_at >= ?1 OR s.runtime IN ('bot', 'grok'))
-                       AND (s.runtime != 'paradev' OR s.last_seen_at >= ?3)
-                       AND h.revoked_at IS NULL
-                       AND (h.expires_at IS NULL OR h.expires_at > ?2)
-                     ORDER BY s.last_seen_at DESC"
-                }
-            };
+            let sql = "SELECT s.agent_id, s.host_id, h.machine_label, h.tier, s.runtime,
+                              s.tainted, s.cwd, s.git_branch, s.status_summary, s.last_seen_at,
+                              EXISTS (
+                                  SELECT 1 FROM message_state ms
+                                  JOIN message_work w ON w.message_id = ms.message_id
+                                  WHERE ms.claimed_by = s.agent_id AND ms.state = 'in_progress'
+                                    AND ms.lease_until > ?2 AND (ms.expires_at IS NULL OR ms.expires_at > ?2)
+                                    AND w.claim_version = ms.version AND w.outcome IS NULL
+                              )
+                       FROM sessions s
+                       JOIN hosts h ON h.host_id = s.host_id
+                       WHERE (s.last_seen_at >= ?1 OR s.runtime IN ('bot', 'grok'))
+                         AND (s.runtime != 'paradev' OR s.last_seen_at >= ?3)
+                         AND h.revoked_at IS NULL
+                         AND (h.expires_at IS NULL OR h.expires_at > ?2)
+                         AND (?4 OR h.tier = 'untrusted_dev')
+                       ORDER BY s.last_seen_at DESC";
             let mut stmt = conn.prepare(sql)?;
-            let rows = stmt.query_map(params![cutoff, now, terminal_cutoff], |r| {
+            let privileged = caller_tier == Tier::PrivilegedOps;
+            let rows = stmt.query_map(params![cutoff, now, terminal_cutoff, privileged], |r| {
                 let agent_id: String = r.get(0)?;
                 let peer_tier: String = r.get(3)?;
                 let peer_tainted = r.get::<_, i64>(5)? != 0;
@@ -704,6 +704,7 @@ impl Database {
                 }
 
                 Ok(PeerInfo {
+                    working: r.get(10)?,
                     addr: format_address(&agent_id, &owner),
                     agent_id,
                     host_id: r.get(1)?,
@@ -719,7 +720,10 @@ impl Database {
             })?;
             let mut out = Vec::new();
             for r in rows {
-                out.push(r?);
+                let peer = r?;
+                if !crate::policy::is_reserved_agent_id(&peer.agent_id) {
+                    out.push(peer);
+                }
             }
             Ok(out)
         })
@@ -889,15 +893,16 @@ impl Database {
 
             // Lookup recipient tier if internal (filtering revoked & expired hosts!)
             let target_info: Option<(String /* host_id */, String /* tier */)> =
-                if target_owner == owner {
+                if target_owner == owner && !crate::policy::is_reserved_agent_id(&to_agent_id) {
                     conn.query_row(
                         "SELECT s.host_id, h.tier
                          FROM sessions s
                          JOIN hosts h ON h.host_id = s.host_id
                          WHERE s.agent_id = ?1
+                           AND (s.runtime != 'paradev' OR s.last_seen_at >= ?3)
                            AND h.revoked_at IS NULL
                            AND (h.expires_at IS NULL OR h.expires_at > ?2)",
-                        params![to_agent_id, now],
+                        params![to_agent_id, now, format_utc_rfc3339(now_dt - Duration::minutes(3))],
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()?
@@ -1294,15 +1299,16 @@ impl Database {
                     });
                 }
 
-                let target_info: Option<(String, String)> = if target_owner == owner {
+                let target_info: Option<(String, String)> = if target_owner == owner && !crate::policy::is_reserved_agent_id(&to_agent_id) {
                     conn.query_row(
                         "SELECT s.host_id, h.tier
                          FROM sessions s
                          JOIN hosts h ON h.host_id = s.host_id
                          WHERE s.agent_id = ?1
+                           AND (s.runtime != 'paradev' OR s.last_seen_at >= ?3)
                            AND h.revoked_at IS NULL
                            AND (h.expires_at IS NULL OR h.expires_at > ?2)",
-                        params![to_agent_id, now],
+                        params![to_agent_id, now, format_utc_rfc3339(now_dt - Duration::minutes(3))],
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()?
@@ -1376,6 +1382,9 @@ impl Database {
                         }
                     }
 
+                    if fence_token.is_some() && parent_state.state != "in_progress" {
+                        return Err(ApoError::Conflict("reply lease no longer active".into()));
+                    }
                     if parent_state.state == "in_progress" {
                         if parent_state.claimed_by.as_deref() != Some(sender_session.agent_id.as_str()) {
                             return Err(ApoError::Conflict(
@@ -1721,74 +1730,46 @@ impl Database {
                 .to_string(),
             )?;
 
-            // Item 11: Only advance seen_cursor to stream_ev.event_seq when unread is drained;
-            // on partial check_inbox, use MIN(event_seq) per claimed message AND cap strictly below
-            // the minimum event_seq of any remaining deliverable message so redeliveries never skip newer messages.
+            // Redeliveries keep their original position. Do not skip earlier unread mail.
             let new_cursor = if remaining_unread == 0 {
                 stream_ev.event_seq
             } else {
+                let mut first_event = conn.prepare(
+                    "SELECT MIN(event_seq) FROM stream_events
+                     WHERE target_host_id = ?1 AND target_agent_id = ?2
+                       AND event_type = 'message.deliverable' AND json_valid(payload_json)
+                       AND CAST(json_extract(payload_json, '$.message_id') AS TEXT) = ?3",
+                )?;
                 let mut claimed_cursor = session.seen_cursor;
                 for c in &claimed {
-                    let pattern = format!("%\"message_id\":\"{}\"%", c.message.id);
-                    if let Some(seq) = conn
-                        .query_row(
-                            "SELECT MIN(event_seq) FROM stream_events
-                             WHERE target_host_id = ?1 AND target_agent_id = ?2
-                               AND event_type = 'message.deliverable'
-                               AND payload_json LIKE ?3",
-                            params![session.host_id, session.agent_id, pattern],
-                            |r| r.get::<_, Option<i64>>(0),
-                        )
-                        .optional()?
-                        .flatten()
-                    {
+                    let seq: Option<i64> = first_event.query_row(
+                        params![session.host_id, session.agent_id, c.message.id],
+                        |r| r.get(0),
+                    )?;
+                    if let Some(seq) = seq {
                         claimed_cursor = claimed_cursor.max(seq);
                     }
                 }
 
-                // Cap strictly below the earliest deliverable event_seq of remaining unclaimed messages
-                let mut rem_stmt = conn.prepare(
-                    "SELECT m.id
+                let earliest_unread: Option<i64> = conn.query_row(
+                    "SELECT MIN((
+                         SELECT MIN(event_seq) FROM stream_events
+                         WHERE target_host_id = ?3 AND target_agent_id = ?4
+                           AND event_type = 'message.deliverable' AND json_valid(payload_json)
+                           AND CAST(json_extract(payload_json, '$.message_id') AS TEXT) = m.id
+                     ))
                      FROM messages m
                      JOIN message_state ms ON ms.message_id = m.id
                      WHERE m.to_addr = ?1
-                       AND (
-                            ms.state = 'delivered'
-                            OR (ms.state = 'in_progress' AND ms.lease_until IS NOT NULL AND ms.lease_until <= ?2)
-                       )
+                       AND (ms.state = 'delivered'
+                            OR (ms.state = 'in_progress' AND ms.lease_until <= ?2))
                        AND (ms.expires_at IS NULL OR ms.expires_at > ?2)",
+                    params![my_addr, now, session.host_id, session.agent_id],
+                    |r| r.get(0),
                 )?;
-                let remaining_ids: Vec<String> = rem_stmt
-                    .query_map(params![my_addr, now], |r| r.get(0))?
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                drop(rem_stmt);
-
-                let mut min_remaining_seq: Option<i64> = None;
-                for rem_id in remaining_ids {
-                    let pattern = format!("%\"message_id\":\"{}\"%", rem_id);
-                    if let Some(seq) = conn
-                        .query_row(
-                            "SELECT MIN(event_seq) FROM stream_events
-                             WHERE target_host_id = ?1 AND target_agent_id = ?2
-                               AND event_type = 'message.deliverable'
-                               AND payload_json LIKE ?3",
-                            params![session.host_id, session.agent_id, pattern],
-                            |r| r.get::<_, Option<i64>>(0),
-                        )
-                        .optional()?
-                        .flatten()
-                    {
-                        min_remaining_seq = Some(match min_remaining_seq {
-                            Some(cur) => cur.min(seq),
-                            None => seq,
-                        });
-                    }
-                }
-
-                if let Some(min_rem) = min_remaining_seq {
-                    claimed_cursor.min(min_rem.saturating_sub(1))
-                } else {
-                    claimed_cursor
+                match earliest_unread {
+                    Some(seq) => claimed_cursor.min(seq.saturating_sub(1)),
+                    None => claimed_cursor,
                 }
             };
 
@@ -1834,6 +1815,24 @@ impl Database {
         message_id: String,
         fence_token: String,
     ) -> Result<AckResult, ApoError> {
+        self.ack_with_outcome(owner, session, message_id, fence_token, None)
+            .await
+    }
+
+    pub(crate) async fn ack_with_outcome(
+        &self,
+        owner: String,
+        session: Session,
+        message_id: String,
+        fence_token: String,
+        outcome: Option<String>,
+    ) -> Result<AckResult, ApoError> {
+        if !matches!(
+            outcome.as_deref(),
+            None | Some("completed" | "failed" | "cancelled")
+        ) {
+            return Err(ApoError::BadRequest("invalid work outcome".into()));
+        }
         enum AckOutcome {
             Completed(Box<AckResult>),
             Expired,
@@ -1894,6 +1893,15 @@ impl Database {
                     }
                 }
 
+                if let Some(ref result) = outcome {
+                    if conn.execute(
+                        "UPDATE message_work SET outcome=?1,updated_at=?2
+                         WHERE message_id=?3 AND claim_version=?4 AND outcome IS NULL",
+                        params![result, now, message_id, st.version],
+                    )? != 1 {
+                        return Err(ApoError::Conflict("no active execution on this lease".into()));
+                    }
+                }
                 let ok = transition_state_cas_in_tx(
                     conn,
                     &message_id,
@@ -1933,7 +1941,7 @@ impl Database {
                     &session.agent_id,
                     &json!({
                         "message_id": message_id,
-                        "fence_token": fence_token,
+                        "outcome": outcome,
                     })
                     .to_string(),
                 )?;
@@ -2310,73 +2318,72 @@ impl Database {
         .await
     }
 
-    /// Item 6 + Item 8: Read `min_retained_event_seq` and replay rows atomically in a SINGLE read transaction.
-    /// Overflow-safe (`id < min_retained.saturating_sub(1)`) and handles negative cursors cleanly.
     pub async fn query_host_stream_replay_snapshot(
         &self,
         host_id: String,
         last_event_id: Option<i64>,
     ) -> Result<StreamReplaySnapshot, ApoError> {
-        self.read(move |conn| {
-            let tx = conn.unchecked_transaction()?;
-            let min_retained = read_min_retained_in_tx(&tx)?;
-            let needs_resync = last_event_id.is_some_and(|id| {
-                let effective = id.max(0);
-                effective < min_retained.saturating_sub(1)
-            });
-            let replay_after = match last_event_id {
-                Some(_) if needs_resync => min_retained.saturating_sub(1),
-                Some(id) => id.max(0),
-                None => 0,
-            };
-            let mut stmt = tx.prepare(
-                "SELECT event_seq, ts, event_type, target_host_id, target_agent_id, payload_json
-                 FROM stream_events
-                 WHERE target_host_id = ?1 AND event_seq > ?2
-                 ORDER BY event_seq ASC",
-            )?;
-            let events: Vec<StreamEvent> = stmt
-                .query_map(params![host_id, replay_after], row_to_stream_event)?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            drop(stmt);
-            tx.commit()?;
-            Ok(StreamReplaySnapshot {
-                min_retained_event_seq: min_retained,
-                needs_resync,
-                events,
-            })
-        })
-        .await
+        self.query_stream_replay_page(Some(host_id), last_event_id, None)
+            .await
     }
 
     pub async fn query_control_stream_replay_snapshot(
         &self,
         last_event_id: Option<i64>,
     ) -> Result<StreamReplaySnapshot, ApoError> {
+        self.query_stream_replay_page(None, last_event_id, None)
+            .await
+    }
+
+    /// Read retention, cursor bounds and a page together. Subsequent pages
+    /// stop at the original snapshot so live writes cannot prolong replay.
+    pub(crate) async fn query_stream_replay_page(
+        &self,
+        host_id: Option<String>,
+        last_event_id: Option<i64>,
+        through: Option<i64>,
+    ) -> Result<StreamReplaySnapshot, ApoError> {
         self.read(move |conn| {
             let tx = conn.unchecked_transaction()?;
             let min_retained = read_min_retained_in_tx(&tx)?;
-            let needs_resync = last_event_id.is_some_and(|id| {
-                let effective = id.max(0);
-                effective < min_retained.saturating_sub(1)
-            });
-            let replay_after = match last_event_id {
-                Some(_) if needs_resync => min_retained.saturating_sub(1),
-                Some(id) => id.max(0),
-                None => 0,
+            let current = current_max_stream_seq(&tx)?;
+            let high_water_seq = through.unwrap_or(current);
+            let last = last_event_id.unwrap_or(0).max(0);
+            let behind = last_event_id.is_some() && last < min_retained.saturating_sub(1);
+            let needs_resync = behind || last > current || high_water_seq > current;
+            let after = if behind {
+                min_retained.saturating_sub(1)
+            } else {
+                last
             };
-            let mut stmt = tx.prepare(
+
+            // Keep the host predicate indexable via idx_stream_host_seq.
+            let sql = if host_id.is_some() {
                 "SELECT event_seq, ts, event_type, target_host_id, target_agent_id, payload_json
-                 FROM stream_events
-                 WHERE event_seq > ?1
-                 ORDER BY event_seq ASC",
-            )?;
-            let events: Vec<StreamEvent> = stmt
-                .query_map(params![replay_after], row_to_stream_event)?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
+                 FROM stream_events WHERE event_seq > ?1 AND event_seq <= ?2 AND target_host_id = ?4
+                 ORDER BY event_seq LIMIT ?3"
+            } else {
+                "SELECT event_seq, ts, event_type, target_host_id, target_agent_id, payload_json
+                 FROM stream_events WHERE event_seq > ?1 AND event_seq <= ?2
+                 ORDER BY event_seq LIMIT ?3"
+            };
+            let mut stmt = tx.prepare(sql)?;
+            let rows = if let Some(host) = host_id {
+                stmt.query_map(
+                    params![after, high_water_seq, REPLAY_PAGE_SIZE, host],
+                    row_to_stream_event,
+                )?
+            } else {
+                stmt.query_map(
+                    params![after, high_water_seq, REPLAY_PAGE_SIZE],
+                    row_to_stream_event,
+                )?
+            };
+            let events = rows.collect::<std::result::Result<Vec<_>, _>>()?;
             drop(stmt);
             tx.commit()?;
             Ok(StreamReplaySnapshot {
+                high_water_seq,
                 min_retained_event_seq: min_retained,
                 needs_resync,
                 events,
@@ -2956,6 +2963,15 @@ pub(crate) fn transition_state_cas_in_tx(
         return Ok(false);
     }
 
+    // A swept run must be reclaimed before either reply path can acknowledge it.
+    if expected_state == "delivered" && next_state == "completed" && conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM message_work WHERE message_id = ?1 AND outcome IS NULL)",
+        [message_id],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Err(ApoError::Conflict("reclaim interrupted work before replying".into()));
+    }
+
     let updated = if let Some((claimed_by, lease_until, fence_token)) = lease_update {
         conn.execute(
             "UPDATE message_state
@@ -2987,6 +3003,13 @@ pub(crate) fn transition_state_cas_in_tx(
     };
 
     if updated == 1 {
+        if expected_state == "in_progress" && next_state == "completed" {
+            conn.execute(
+                "UPDATE message_work SET outcome = 'completed', updated_at = ?1
+                 WHERE message_id = ?2 AND claim_version = ?3 AND outcome IS NULL",
+                params![now, message_id, expected_version],
+            )?;
+        }
         conn.execute(
             "INSERT INTO message_transitions (message_id, from_state, to_state, actor, ts)
              VALUES (?1, ?2, ?3, ?4, ?5)",

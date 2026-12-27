@@ -1,8 +1,7 @@
 use anyhow::Result;
 use rusqlite::Connection;
 
-/// Complete SQLite WAL schema: 16 core RFC-0001 Section 10.1 tables + additive `trace_usage`
-/// (17 tables total), 10 operational indexes, and 6 immutability triggers.
+/// SQLite WAL schema including delivery, execution and trace accounting.
 pub const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS hosts (
     host_id             TEXT PRIMARY KEY,
@@ -83,6 +82,15 @@ CREATE TABLE IF NOT EXISTS message_state (
     lease_until         TEXT,
     fence_token         TEXT,
     updated_at          TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS message_work (
+    message_id TEXT PRIMARY KEY REFERENCES messages(id),
+    claim_version INTEGER NOT NULL,
+    attempt INTEGER NOT NULL,
+    progress INTEGER NOT NULL CHECK(progress BETWEEN 0 AND 100),
+    outcome TEXT CHECK(outcome IN ('completed','failed','cancelled')),
+    updated_at TEXT NOT NULL
 );
 
 -- Append-only transitions (BEFORE UPDATE / BEFORE DELETE ABORT triggers)
@@ -202,6 +210,9 @@ CREATE INDEX IF NOT EXISTS idx_outbox_message_id   ON outbox(message_id);
 CREATE INDEX IF NOT EXISTS idx_messages_inbox      ON messages(to_addr, received_at);
 CREATE INDEX IF NOT EXISTS idx_msg_state_lease     ON message_state(state, lease_until);
 CREATE INDEX IF NOT EXISTS idx_msg_state_expires   ON message_state(state, expires_at);
+CREATE INDEX IF NOT EXISTS idx_stream_delivery_message
+    ON stream_events(target_host_id, target_agent_id, CAST(json_extract(payload_json, '$.message_id') AS TEXT), event_seq)
+    WHERE event_type = 'message.deliverable' AND json_valid(payload_json);
 CREATE INDEX IF NOT EXISTS idx_stream_host_seq     ON stream_events(target_host_id, event_seq);
 CREATE INDEX IF NOT EXISTS idx_approvals_pending   ON approvals(decision, created_at);
 CREATE INDEX IF NOT EXISTS idx_approvals_message_id ON approvals(message_id);

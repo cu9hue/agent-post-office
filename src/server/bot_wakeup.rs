@@ -78,7 +78,11 @@ impl Wakeup {
             .json(&serde_json::json!({"event":"message.deliverable","agent_id":self.agent_id}))
             .send()
             .await?;
-        if !result.status().is_success() {
+        let accepted = match self.kind {
+            BotKind::Grok => result.status() == reqwest::StatusCode::OK,
+            BotKind::Bot => result.status().is_success(),
+        };
+        if !accepted {
             bail!("webhook rejected");
         }
         Ok(())

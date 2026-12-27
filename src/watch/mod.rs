@@ -11,7 +11,7 @@ use crate::db::models::{AgentInboxSummary, StreamEvent};
 use crate::hooks::detect_git_branch;
 use crate::server::UpsertSessionResponse;
 use crate::watch::notify::send_notification;
-use crate::watch::state::WatchState;
+use crate::watch::state::{CachedSession, WatchState};
 use crate::watch::worker::{headless_session_id, FlockGuard, WorkerScheduler};
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
@@ -19,13 +19,13 @@ use futures_util::StreamExt;
 use rand::Rng;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::watch;
+use tokio::sync::{watch, Mutex as AsyncMutex};
 
 const MAX_WATCH_SOCK_REQUEST_BYTES: u64 = 64 * 1024;
 const WATCH_SOCK_READ_TIMEOUT: Duration = Duration::from_millis(100);
@@ -37,6 +37,8 @@ const SSE_HEADERS_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
 const MAX_SSE_DATA_BYTES: usize = 2 * 1024 * 1024;
 
+type UpsertLocks = HashMap<(String, String), Weak<AsyncMutex<()>>>;
+
 struct WatchContext {
     config: HostConfig,
     host_token: String,
@@ -45,20 +47,23 @@ struct WatchContext {
     workers: WorkerScheduler,
     seq_tx: watch::Sender<i64>,
     seq_rx: watch::Receiver<i64>,
-    in_flight_upserts: Mutex<HashSet<(String, String)>>,
+    upsert_locks: Mutex<UpsertLocks>,
     sse_idle_timeout: Duration,
 }
 
-struct InFlightGuard {
-    ctx: Arc<WatchContext>,
-    key: (String, String),
-}
-
-impl Drop for InFlightGuard {
-    fn drop(&mut self) {
-        if let Ok(mut set) = self.ctx.in_flight_upserts.lock() {
-            set.remove(&self.key);
+impl WatchContext {
+    fn upsert_lock(&self, runtime: &str, session_id: &str) -> Arc<AsyncMutex<()>> {
+        let mut locks = self.upsert_locks.lock().unwrap();
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let slot = locks
+            .entry((runtime.into(), session_id.into()))
+            .or_default();
+        if let Some(lock) = slot.upgrade() {
+            return lock;
         }
+        let lock = Arc::new(AsyncMutex::new(()));
+        *slot = Arc::downgrade(&lock);
+        lock
     }
 }
 
@@ -101,7 +106,7 @@ pub async fn start_watch_with_sse_idle_timeout(
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .build()?;
-    let workers = WorkerScheduler::new(config.headless_workers.clone());
+    let workers = WorkerScheduler::new(config.headless_workers.clone()).with_state(state.clone());
 
     let ctx = Arc::new(WatchContext {
         config: config.clone(),
@@ -111,7 +116,7 @@ pub async fn start_watch_with_sse_idle_timeout(
         workers,
         seq_tx,
         seq_rx,
-        in_flight_upserts: Mutex::new(HashSet::new()),
+        upsert_locks: Mutex::default(),
         sse_idle_timeout,
     });
 
@@ -225,12 +230,6 @@ pub async fn start_watch_with_sse_idle_timeout(
                     let cwd_path = expand_tilde(&worker.cwd);
                     let cwd_str = cwd_path.to_string_lossy().into_owned();
                     let git_branch = detect_git_branch(Some(&cwd_str));
-                    let has_cached_secret = ctx_hb
-                        .state
-                        .get_cached_session("headless", &sess_id)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|c| !c.session_secret.is_empty());
                     if let Err(e) = perform_hub_upsert(
                         &ctx_hb,
                         "headless",
@@ -238,7 +237,7 @@ pub async fn start_watch_with_sse_idle_timeout(
                         Some(&cwd_str),
                         git_branch.as_deref(),
                         Some(&worker.agent_id),
-                        has_cached_secret,
+                        Upsert::Heartbeat,
                         None,
                     )
                     .await
@@ -318,21 +317,40 @@ async fn handle_watch_conn(ctx: Arc<WatchContext>, stream: UnixStream) -> Result
     Ok(())
 }
 
+fn cached_credentials(ctx: &WatchContext, runtime: &str, session_id: &str) -> Value {
+    match ctx.state.get_cached_session(runtime, session_id) {
+        Ok(Some(s)) if !s.session_secret.is_empty() => {
+            json!({"ok":true, "cached":true,"agent_id":s.agent_id,"session_secret":s.session_secret})
+        }
+        _ => json!({"ok":false,"error":"unregistered session"}),
+    }
+}
+
 async fn dispatch_watch_rpc(ctx: &Arc<WatchContext>, req: Value) -> Value {
     let op = req.get("op").and_then(|v| v.as_str()).unwrap_or("");
     // Native hooks and the CLI share the mailbox discovered by the watcher.
-    let paradev_id = if ctx.config.paradev.is_some() {
-        req["paradev_terminal"].as_str().and_then(|terminal| {
+    let paradev_id = match (
+        ctx.config.paradev.as_ref(),
+        req["paradev_terminal"].as_str(),
+    ) {
+        (Some(_), Some(terminal)) => {
             let engine = match (op, req["runtime"].as_str()) {
                 ("paradev_session", _) => req["engine"].as_str(),
                 ("upsert_session" | "check_and_latch", Some("claude")) => Some("claude"),
                 ("upsert_session" | "check_and_latch", Some("antigravity")) => Some("agy"),
-                _ => return None,
+                _ => None,
             };
-            ctx.state.paradev_session(terminal, engine).ok().flatten()
-        })
-    } else {
-        None
+            if engine.is_some() || op == "paradev_session" {
+                // A hook can run before discovery. Never fall back to a second native mailbox.
+                let Ok(Some(id)) = ctx.state.paradev_session(terminal, engine) else {
+                    return json!({"ok":false,"error":"unregistered Paradev terminal"});
+                };
+                Some(id)
+            } else {
+                None
+            }
+        }
+        _ => None,
     };
     match op {
         "ping" => {
@@ -367,20 +385,32 @@ async fn dispatch_watch_rpc(ctx: &Arc<WatchContext>, req: Value) -> Value {
         }
 
         "paradev_session" | "upsert_session" if op == "paradev_session" || paradev_id.is_some() => {
-            match paradev_id
-                .and_then(|id| ctx.state.get_cached_session("paradev", &id).ok().flatten())
-            {
-                Some(s) => {
-                    json!({"ok":true, "cached":true,"agent_id":s.agent_id,"session_secret":s.session_secret})
-                }
+            match paradev_id {
+                Some(id) => cached_credentials(ctx, "paradev", &id),
                 None => json!({"ok":false,"error":"unregistered Paradev terminal"}),
             }
         }
 
         // Item 5 + Item 13: Lazy session upsert.
-        // Return cached credentials immediately (<1ms) and deduplicate background hub refreshes
-        // using `in_flight_upserts`.
-        "upsert_session" => {
+        // Cached callers never wait on a background refresh.
+        "headless_session" | "upsert_session" => {
+            // Startup mail can wake a worker before its heartbeat. Join registration
+            // using only the configured worker identity, ignoring other caller fields.
+            let req = if op == "headless_session" {
+                let Some(id) = req["worker_id"]
+                    .as_str()
+                    .filter(|id| ctx.workers.is_headless_worker(id))
+                else {
+                    return json!({"ok":false,"error":"unknown headless worker"});
+                };
+                json!({
+                    "runtime": "headless",
+                    "session_id": headless_session_id(id),
+                    "preferred_agent_id": id,
+                })
+            } else {
+                req
+            };
             let Some(runtime) = req.get("runtime").and_then(|v| v.as_str()) else {
                 return json!({ "ok": false, "error": "missing runtime" });
             };
@@ -416,35 +446,22 @@ async fn dispatch_watch_rpc(ctx: &Arc<WatchContext>, req: Value) -> Value {
                         throttle_secs > 0 && (now_epoch - c.last_upsert_epoch) >= throttle_secs;
 
                     if metadata_changed || throttle_expired {
-                        let key = (runtime.to_string(), session_id.to_string());
-                        let should_spawn = ctx
-                            .in_flight_upserts
-                            .lock()
-                            .map(|mut set| set.insert(key.clone()))
-                            .unwrap_or(false);
-                        if should_spawn {
-                            let bg_ctx = ctx.clone();
-                            let bg_cwd = cwd.clone();
-                            let bg_branch = git_branch.clone();
-                            let bg_pref = preferred_agent_id.clone();
-                            tokio::spawn(async move {
-                                let _guard = InFlightGuard {
-                                    ctx: bg_ctx.clone(),
-                                    key: key.clone(),
-                                };
-                                let _ = perform_hub_upsert(
-                                    &bg_ctx,
-                                    &key.0,
-                                    &key.1,
-                                    bg_cwd.as_deref(),
-                                    bg_branch.as_deref(),
-                                    bg_pref.as_deref(),
-                                    true,
-                                    None,
-                                )
-                                .await;
-                            });
-                        }
+                        let bg_ctx = ctx.clone();
+                        let runtime = runtime.to_string();
+                        let session_id = session_id.to_string();
+                        tokio::spawn(async move {
+                            let _ = perform_hub_upsert(
+                                &bg_ctx,
+                                &runtime,
+                                &session_id,
+                                cwd.as_deref(),
+                                git_branch.as_deref(),
+                                preferred_agent_id.as_deref(),
+                                Upsert::BackgroundRefresh,
+                                None,
+                            )
+                            .await;
+                        });
                     }
 
                     return json!({
@@ -464,16 +481,16 @@ async fn dispatch_watch_rpc(ctx: &Arc<WatchContext>, req: Value) -> Value {
                 cwd.as_deref(),
                 git_branch.as_deref(),
                 preferred_agent_id.as_deref(),
-                false,
+                Upsert::Register,
                 None,
             )
             .await
             {
-                Ok(saved) => json!({
+                Ok((saved, cached)) => json!({
                     "ok": true,
                     "agent_id": saved.agent_id,
                     "session_secret": saved.session_secret,
-                    "cached": false,
+                    "cached": cached,
                 }),
                 Err(e) => json!({ "ok": false, "error": e.to_string() }),
             }
@@ -514,6 +531,12 @@ async fn dispatch_watch_rpc(ctx: &Arc<WatchContext>, req: Value) -> Value {
     }
 }
 
+enum Upsert {
+    Register,
+    BackgroundRefresh,
+    Heartbeat,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn perform_hub_upsert(
     ctx: &WatchContext,
@@ -522,9 +545,25 @@ async fn perform_hub_upsert(
     cwd: Option<&str>,
     git_branch: Option<&str>,
     preferred_agent_id: Option<&str>,
-    refresh_only: bool,
+    mode: Upsert,
     initial_summary: Option<&str>,
-) -> Result<crate::watch::state::CachedSession> {
+) -> Result<(CachedSession, bool /* cached */)> {
+    let lock = ctx.upsert_lock(runtime, session_id);
+    let _guard = match mode {
+        Upsert::BackgroundRefresh => lock.try_lock()?,
+        _ => lock.lock().await,
+    };
+    // Another hook or heartbeat may have registered while we waited. Repeating
+    // registration would invalidate the secret already returned to that caller.
+    let cached = ctx
+        .state
+        .get_cached_session(runtime, session_id)?
+        .filter(|session| !session.session_secret.is_empty());
+    let refresh_only = cached.is_some();
+    if let (Upsert::Register, Some(session)) = (mode, cached) {
+        return Ok((session, true));
+    }
+
     let url = format!(
         "{}/v1/host/sessions/upsert",
         ctx.config.hub.url.trim_end_matches('/')
@@ -565,7 +604,7 @@ async fn perform_hub_upsert(
     }
     let body: UpsertSessionResponse = r.json().await.context("decode hub upsert")?;
     let now_epoch = Utc::now().timestamp();
-    ctx.state.upsert_cached_session(
+    let saved = ctx.state.upsert_cached_session(
         runtime,
         session_id,
         &body.agent_id,
@@ -573,7 +612,8 @@ async fn perform_hub_upsert(
         now_epoch,
         cwd,
         git_branch,
-    )
+    )?;
+    Ok((saved, false))
 }
 
 #[derive(Debug, Deserialize)]
@@ -598,8 +638,11 @@ async fn reconcile_inbox_summary(ctx: &WatchContext) -> Result<()> {
         anyhow::bail!("inbox summary status {}", resp.status());
     }
     let summary: InboxSummaryResponse = resp.json().await?;
+    if summary.current_event_seq < ctx.state.get_last_event_seq()? {
+        ctx.state.reset_event_watermarks()?;
+    }
     for a in summary.agents {
-        let _ = ctx.state.record_inbox_update(
+        ctx.state.record_inbox_update(
             &a.agent_id,
             a.unread_count,
             if a.latest_deliverable_seq > 0 {
@@ -608,7 +651,7 @@ async fn reconcile_inbox_summary(ctx: &WatchContext) -> Result<()> {
                 None
             },
             summary.current_event_seq,
-        );
+        )?;
         if a.unread_count > 0 && ctx.workers.is_headless_worker(&a.agent_id) {
             ctx.workers.schedule_wake(&a.agent_id);
         }

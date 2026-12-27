@@ -84,7 +84,7 @@ impl JsonRpcResponse {
 }
 
 pub fn mcp_tools_schema() -> Value {
-    json!({
+    let mut schema = json!({
         "tools": [
             {
                 "name": "list_peers",
@@ -92,6 +92,9 @@ pub fn mcp_tools_schema() -> Value {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
+                        "query": { "type": "string", "description": "Match a visible address, machine, runtime, introduction or contact name" },
+                        "runtime": { "type": "string", "description": "Only local peers with this runtime" },
+                        "working": { "type": "boolean", "description": "Filter local peers by active APO work. False does not guarantee availability." },
                         "agent_id": { "type": "string", "description": "Stamped by PreToolUse hook" },
                         "session_secret": { "type": "string", "description": "Stamped by PreToolUse hook" }
                     }
@@ -131,7 +134,7 @@ pub fn mcp_tools_schema() -> Value {
             },
             {
                 "name": "check_inbox",
-                "description": "Claim deliverable unread messages with a delivery lease and broker-stamped untrusted_message framing.",
+                "description": "Claim unread messages with a delivery lease and untrusted_message framing. For long tasks call start_work and renew_work before lease_until.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -191,7 +194,8 @@ pub fn mcp_tools_schema() -> Value {
                         "agent_id": { "type": "string" },
                         "session_secret": { "type": "string" },
                         "message_id": { "type": "string" },
-                        "fence_token": { "type": "string" }
+                        "fence_token": { "type": "string" },
+                        "outcome": { "enum":["completed","failed","cancelled"], "description":"Optional result of a started execution" }
                     }
                 }
             },
@@ -210,7 +214,33 @@ pub fn mcp_tools_schema() -> Value {
                 }
             }
         ]
-    })
+    });
+    for (name, description) in [
+        ("start_work", "Start work on a claimed message. Renew before lease_until. Reply or acknowledge to finish."),
+        ("renew_work", "Extend the execution lease up to message expiry. Optionally report percent progress."),
+        ("work_status", "Check delivery and execution separately for a message you sent or received."),
+    ] {
+        let mut input = json!({
+            "type": "object",
+            "required": ["message_id"],
+            "properties": {
+                "message_id": { "type": "string" },
+                "agent_id": { "type": "string" },
+                "session_secret": { "type": "string" }
+            }
+        });
+        if name != "work_status" {
+            input["required"] = json!(["message_id", "fence_token"]);
+            input["properties"]["fence_token"] = json!({ "type": "string" });
+            input["properties"]["progress"] = json!({ "type": "integer", "minimum": 0, "maximum": 100 });
+        }
+        schema["tools"].as_array_mut().unwrap().push(json!({
+            "name": name,
+            "description": description,
+            "inputSchema": input
+        }));
+    }
+    schema
 }
 
 pub(super) const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
@@ -399,7 +429,25 @@ pub(super) async fn call_authenticated(
                 .list_active_peers(owner, caller_tier, active_window_mins)
                 .await
             {
-                Ok(peers) => {
+                Ok(mut peers) => {
+                    // Filter only fields already cleared for this caller.
+                    let query = args["query"].as_str().unwrap_or("").trim().to_lowercase();
+                    let runtime = args["runtime"].as_str();
+                    let working = args["working"].as_bool();
+                    let matches = |s: &str| query.is_empty() || s.to_lowercase().contains(&query);
+                    peers.retain(|p| {
+                        runtime.is_none_or(|r| p.runtime == r)
+                            && working.is_none_or(|w| p.working == w)
+                            && (matches(&p.addr)
+                                || matches(&p.machine_label)
+                                || matches(&p.runtime)
+                                || p.status_summary.as_deref().is_some_and(matches))
+                    });
+                    allowed_contacts.retain(|c| {
+                        runtime.is_none()
+                            && working.is_none()
+                            && (matches(&c.contact_id) || matches(&c.display_name))
+                    });
                     let payload = json!({
                         "peers": peers,
                         "contacts": allowed_contacts,
@@ -674,6 +722,58 @@ pub(super) async fn call_authenticated(
             }
         }
 
+        "start_work" | "renew_work" | "work_status" => {
+            use crate::db::work::{WorkAction, WorkUpdate};
+            let Some(message_id) = args["message_id"].as_str() else {
+                return JsonRpcResponse::err(id, -32602, "message_id is required", None);
+            };
+            if tool_name == "work_status" {
+                return match state
+                    .db
+                    .work_status(owner, session, message_id.into())
+                    .await
+                {
+                    Ok(v) => tool_result(id, v),
+                    Err(e) => JsonRpcResponse::from_apo_error(id, e),
+                };
+            }
+            let action = if tool_name == "start_work" {
+                WorkAction::Start
+            } else {
+                WorkAction::Renew
+            };
+            let Some(fence) = args["fence_token"].as_str() else {
+                return JsonRpcResponse::err(id, -32602, "fence_token is required", None);
+            };
+            let progress = match args.get("progress") {
+                None => None,
+                Some(n) => match n.as_u64() {
+                    Some(n @ 0..=100) => Some(n as u8),
+                    _ => {
+                        return JsonRpcResponse::err(id, -32602, "progress must be 0 to 100", None)
+                    }
+                },
+            };
+            match state
+                .db
+                .update_work(
+                    owner,
+                    session,
+                    WorkUpdate {
+                        id: message_id.into(),
+                        action,
+                        fence: fence.into(),
+                        progress,
+                    },
+                    state.config.lease_ttl_secs,
+                )
+                .await
+            {
+                Ok(v) => tool_result(id, v),
+                Err(e) => JsonRpcResponse::from_apo_error(id, e),
+            }
+        }
+
         "check_inbox" => {
             let limit = args
                 .get("limit")
@@ -723,7 +823,19 @@ pub(super) async fn call_authenticated(
                     let text = if framed_blocks.is_empty() {
                         "No unread messages.".to_string()
                     } else {
-                        framed_blocks.join("\n\n")
+                        framed_blocks
+                            .iter()
+                            .zip(&res.messages)
+                            .map(|(frame, c)| {
+                                let lease = json!({
+                                    "message_id": c.message.id,
+                                    "fence_token": c.state.fence_token,
+                                    "lease_until": c.state.lease_until
+                                });
+                                format!("{frame}\n{lease}")
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n\n")
                     };
                     JsonRpcResponse::ok(
                         id,
@@ -960,9 +1072,20 @@ pub(super) async fn call_authenticated(
                     None,
                 );
             };
+            let outcome = match args.get("outcome") {
+                None => None,
+                Some(Value::String(s)) => Some(s.clone()),
+                Some(_) => return JsonRpcResponse::err(id, -32602, "invalid work outcome", None),
+            };
             match state
                 .db
-                .ack_message_leased(owner, session, message_id.to_string(), fence_token.to_string())
+                .ack_with_outcome(
+                    owner,
+                    session,
+                    message_id.to_string(),
+                    fence_token.to_string(),
+                    outcome,
+                )
                 .await
             {
                 Ok(res) => {
@@ -1015,4 +1138,15 @@ pub(super) async fn call_authenticated(
 
         other => JsonRpcResponse::err(id, -32601, format!("unknown tool: {}", other), None),
     }
+}
+
+fn tool_result(id: Option<Value>, value: Value) -> JsonRpcResponse {
+    JsonRpcResponse::ok(
+        id,
+        json!({
+            "content": [{ "type": "text", "text": value.to_string() }],
+            "structuredContent": value,
+            "isError": false
+        }),
+    )
 }

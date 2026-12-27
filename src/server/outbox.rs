@@ -187,6 +187,19 @@ async fn dispatch_single_outbox_item(
         }
     }
 
+    // Don't consume a half-open probe or retry attempt while contacts are unreadable.
+    let Some(contacts) = app.try_load_contacts().await else {
+        let defer_until = format_utc_rfc3339(Utc::now() + Duration::seconds(2));
+        if let Err(e) = app
+            .db
+            .defer_outbox_item(item.id.clone(), locked_until, defer_until)
+            .await
+        {
+            tracing::warn!("defer_outbox_item (contacts) failed for {}: {}", item.id, e);
+        }
+        return;
+    };
+
     // 3. Circuit breaker check (`closed` | `open` -> defer | `open` past probe -> single `half_open` probe)
     match app
         .db
@@ -210,7 +223,6 @@ async fn dispatch_single_outbox_item(
     }
 
     // 4. Dynamically resolve current `contacts.yaml[contact_id]` at dispatch time!
-    let contacts = app.load_contacts().await;
     let Some(contact) = contacts.contacts.get(&item.contact_id) else {
         if let Err(e) = app
             .db

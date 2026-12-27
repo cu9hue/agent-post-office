@@ -290,19 +290,15 @@ async fn wakeups_retry_without_forwarding_mail_or_consuming_it() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-    let (ready, gate) = tokio::sync::watch::channel(false);
+    let (ready, gate) = tokio::sync::watch::channel(StatusCode::SERVICE_UNAVAILABLE);
     let router = Router::new().route(
         "/wake",
         post(move |headers: HeaderMap, Json(payload): Json<Value>| {
             let tx = tx.clone();
-            let success = *gate.borrow();
+            let status = *gate.borrow();
             async move {
                 tx.send((headers, payload)).await.unwrap();
-                if success {
-                    StatusCode::OK
-                } else {
-                    StatusCode::SERVICE_UNAVAILABLE
-                }
+                status
             }
         }),
     );
@@ -317,7 +313,7 @@ async fn wakeups_retry_without_forwarding_mail_or_consuming_it() {
     let url = format!("http://{}/mcp/grok", server.http_addr);
     let send = || json!({"to":"grok","body":"private test message"});
     call(&format!("{url}/sender"), &sender, "send_message", send()).await;
-    for _ in 0..2 {
+    for next_status in [StatusCode::ACCEPTED, StatusCode::OK, StatusCode::OK] {
         let (headers, body) = timeout(Duration::from_secs(6), rx.recv())
             .await
             .unwrap()
@@ -327,7 +323,7 @@ async fn wakeups_retry_without_forwarding_mail_or_consuming_it() {
             body,
             json!({"event":"message.deliverable","agent_id":"grok"})
         );
-        ready.send(true).unwrap();
+        ready.send(next_status).unwrap();
     }
     assert!(timeout(Duration::from_millis(2300), rx.recv())
         .await
@@ -720,4 +716,285 @@ notify_idle=true
     assert_eq!(inbox["messages"], json!([]));
     watch.shutdown();
     server.shutdown_and_drain().await;
+}
+
+#[tokio::test]
+async fn reserved_addresses_cannot_be_registered() {
+    let (dir, _, db) = hub();
+    let (host, _) = db
+        .enroll_host_sync("mac", Tier::UntrustedDev, None, "alice")
+        .unwrap();
+    for name in ["human", "fast_lane", "proposal_runner", "inbox"] {
+        assert!(!command(dir.path(), &["bot-enroll", "--agent-id", name])
+            .status
+            .success());
+        assert!(db
+            .upsert_session(
+                host.clone(),
+                "headless".into(),
+                name.into(),
+                None,
+                None,
+                Some(name.into()),
+                false
+            )
+            .await
+            .is_err());
+    }
+    // Simulate a mailbox enrolled before the reserved ID check.
+    let (_, secret) = db
+        .upsert_session(
+            host.clone(),
+            "headless".into(),
+            "legacy".into(),
+            None,
+            None,
+            Some("legacy".into()),
+            false,
+        )
+        .await
+        .unwrap();
+    db.write_tx_sync(|conn| {
+        conn.execute(
+            "UPDATE sessions SET agent_id='inbox' WHERE agent_id='legacy'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(db
+        .authenticate_session(&host.host_id, "inbox", &secret.unwrap())
+        .await
+        .unwrap()
+        .is_none());
+    assert!(db
+        .upsert_session(
+            host,
+            "headless".into(),
+            "legacy".into(),
+            None,
+            None,
+            None,
+            false
+        )
+        .await
+        .is_err());
+    assert!(db
+        .list_active_peers("alice".into(), Tier::UntrustedDev, 30)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+async fn rejected(url: &str, key: &str, name: &str, args: Value, code: i64) {
+    let result: Value = rpc(
+        url,
+        key,
+        "tools/call",
+        json!({"name":name,"arguments":args}),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(
+        result["error"]["code"], code,
+        "unexpected result for {name}"
+    );
+}
+
+#[tokio::test]
+async fn execution_is_separate_from_delivery_and_only_current_owner_can_finish() {
+    let (dir, cfg, db) = hub();
+    let a = bot(dir.path(), "alicebot");
+    let b = bot(dir.path(), "worker");
+    let c = bot(dir.path(), "other");
+    let kp = KeyPair::load_from_path(Path::new(&cfg.key_path)).unwrap();
+    let mut srv = start_server(cfg, db.clone(), kp).await.unwrap();
+    let base = format!("http://{}/mcp/bot", srv.http_addr);
+    let (sender, worker) = (format!("{base}/alicebot"), format!("{base}/worker"));
+    let sent = call(
+        &sender,
+        &a,
+        "send_message",
+        json!({"to":"worker","body":"run","ttl_seconds":900}),
+    )
+    .await;
+    let id = &sent["message_id"];
+    let status = json!({"message_id":id});
+    let inbox = call(&worker, &b, "check_inbox", json!({})).await;
+    let m = &inbox["messages"][0];
+    let args = json!({"message_id":id,"fence_token":m["fence_token"]});
+    let state = call(&sender, &a, "work_status", status.clone()).await;
+    assert_eq!(state["delivery"], "in_progress");
+    assert_eq!(state["execution"], "not_started");
+    rejected(
+        &format!("{base}/other"),
+        &c,
+        "work_status",
+        status.clone(),
+        -32003,
+    )
+    .await;
+    rejected(&worker, &b, "renew_work", args.clone(), -32009).await;
+    rejected(&sender, &a, "start_work", args.clone(), -32003).await;
+    assert_eq!(
+        call(&worker, &b, "start_work", args.clone()).await["execution"],
+        "running"
+    );
+    call(
+        &worker,
+        &b,
+        "update_presence",
+        json!({"status_summary":"I review billing changes"}),
+    )
+    .await;
+    let filter = json!({"query":"BiLLing", "runtime":"bot","working":true});
+    let matches = call(&sender, &a, "list_peers", filter.clone()).await;
+    assert_eq!(matches["peers"].as_array().unwrap().len(), 1);
+    assert_eq!(matches["peers"][0]["agent_id"], "worker");
+    assert_eq!(matches["peers"][0]["working"], true);
+    let absent = call(
+        &sender,
+        &a,
+        "list_peers",
+        json!({"query":"billing","runtime":"paradev"}),
+    )
+    .await;
+    assert_eq!(absent["peers"], json!([]));
+    let mut progress = args.clone();
+    progress["progress"] = json!(40);
+    let renewed = call(&worker, &b, "renew_work", progress).await;
+    assert_eq!(renewed["progress"], 40);
+    assert!(renewed["lease_until"].as_str().unwrap() >= m["lease_until"].as_str().unwrap());
+    let state = call(&sender, &a, "work_status", status.clone()).await;
+    assert_eq!(state["progress"], 40);
+    assert!(state.get("fence_token").is_none());
+    db.write_tx_sync(|conn| {
+        conn.execute(
+            "UPDATE message_state SET lease_until='2000-01-01T00:00:00Z' WHERE state='in_progress'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        call(&sender, &a, "list_peers", filter).await["peers"],
+        json!([])
+    );
+    assert_eq!(
+        call(&sender, &a, "work_status", status.clone()).await["execution"],
+        "interrupted"
+    );
+    rejected(&worker, &b, "renew_work", args.clone(), -32009).await;
+    let late = json!({"in_reply_to":id,"fence_token":m["fence_token"],"body":"late"});
+    db.sweep_expired_leases("alice".into()).await.unwrap();
+    rejected(&worker, &b, "reply_message", late.clone(), -32009).await;
+    rejected(
+        &worker,
+        &b,
+        "reply_message",
+        json!({"in_reply_to":id,"body":"stale"}),
+        -32009,
+    )
+    .await;
+    let next = call(&worker, &b, "check_inbox", json!({})).await;
+    let fence = &next["messages"][0]["fence_token"];
+    assert_ne!(fence, &m["fence_token"]);
+    assert_eq!(
+        call(
+            &worker,
+            &b,
+            "start_work",
+            json!({"message_id":id,"fence_token":fence})
+        )
+        .await["attempt"],
+        2
+    );
+    let reply =
+        json!({"in_reply_to":id,"fence_token":fence,"body":"finished","client_msg_id":"reply-1"});
+    call(&worker, &b, "reply_message", reply.clone()).await;
+    assert_eq!(
+        call(&worker, &b, "reply_message", reply).await["was_duplicate"],
+        true
+    );
+    rejected(&worker, &b, "reply_message", late, -32009).await;
+    assert_eq!(
+        call(&sender, &a, "work_status", status).await["execution"],
+        "completed"
+    );
+    assert_eq!(
+        call(&sender, &a, "check_inbox", json!({})).await["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    srv.shutdown_and_drain().await;
+}
+
+#[tokio::test]
+async fn work_outcomes_are_explicit_and_retired_terminals_are_unreachable() {
+    let (dir, cfg, db) = hub();
+    let sender = bot(dir.path(), "sender");
+    let worker = bot(dir.path(), "worker");
+    let kp = KeyPair::load_from_path(Path::new(&cfg.key_path)).unwrap();
+    let mut srv = start_server(cfg, db.clone(), kp).await.unwrap();
+    let base = format!("http://{}/mcp/bot", srv.http_addr);
+    let (a, b) = (format!("{base}/sender"), format!("{base}/worker"));
+    let (host, _) = db
+        .enroll_host_sync("mac", Tier::UntrustedDev, None, "alice")
+        .unwrap();
+    db.upsert_session(
+        host,
+        "paradev".into(),
+        "oldid".into(),
+        None,
+        None,
+        Some("old".into()),
+        false,
+    )
+    .await
+    .unwrap();
+    db.write_tx_sync(|conn| {
+        conn.execute(
+            "UPDATE sessions SET last_seen_at='2000-01-01T00:00:00Z' WHERE agent_id='old'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    rejected(
+        &a,
+        &sender,
+        "send_message",
+        json!({"to":"old","body":"test"}),
+        -32003,
+    )
+    .await;
+    for outcome in ["failed", "cancelled"] {
+        let msg = call(
+            &a,
+            &sender,
+            "send_message",
+            json!({"to":"worker","body":"task","ttl_seconds":90}),
+        )
+        .await;
+        let claim = call(&b, &worker, "check_inbox", json!({})).await;
+        let mut args = json!({"message_id":msg["message_id"],"fence_token":claim["messages"][0]["fence_token"]});
+        let run = call(&b, &worker, "start_work", args.clone()).await;
+        assert_eq!(run["lease_until"], run["expires_at"]);
+        args["outcome"] = json!(outcome);
+        call(&b, &worker, "ack_message", args).await;
+        let status = call(
+            &a,
+            &sender,
+            "work_status",
+            json!({"message_id":msg["message_id"]}),
+        )
+        .await;
+        assert_eq!(status["delivery"], "completed");
+        assert_eq!(status["execution"], outcome);
+    }
+    srv.shutdown_and_drain().await;
 }

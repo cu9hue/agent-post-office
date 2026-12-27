@@ -1,4 +1,4 @@
-use super::{perform_hub_upsert, WatchContext};
+use super::{client, perform_hub_upsert, Upsert, WatchContext};
 use crate::config::{expand_tilde, HostConfig, ParadevConfig};
 use crate::hooks::APO_TOOL_NAMES;
 use crate::mcp::forward_mcp_request;
@@ -113,7 +113,7 @@ async fn sync_terminal(
         .paradev_session(id, Some(&agent.id))?
         .context("missing Paradev session")?;
     let cached = ctx.state.get_cached_session("paradev", &session_id)?;
-    if cached.as_ref().map_or(true, |s| {
+    if cached.as_ref().is_none_or(|s| {
         chrono::Utc::now().timestamp() - s.last_upsert_epoch >= 60
     }) {
         let short = session_id[session_id.len() - 8..].to_ascii_lowercase();
@@ -140,7 +140,7 @@ async fn sync_terminal(
             None,
             None,
             Some(&name),
-            cached.is_some(),
+            Upsert::Heartbeat,
             Some(&summary),
         )
         .await?;
@@ -202,12 +202,7 @@ pub(crate) fn terminal_id() -> Option<String> {
         .ok()
 }
 
-/// Existing sessions inherit a terminal ID even when started before APO was installed.
-pub async fn mail(cfg: &HostConfig, tool: &str, raw: Option<&str>) -> Result<Value> {
-    let engine = std::env::var("PARADEV_AGENT_ID")
-        .or_else(|_| std::env::var("SUPERSET_AGENT_ID"))
-        .ok();
-    let id = terminal_id().context("run apo mail from a Paradev agent terminal")?;
+pub fn mail_args<'a>(tool: &'a str, raw: Option<&str>) -> Result<(&'a str, Value)> {
     let (tool, args) = if tool == "introduce" {
         let summary = sanitize_display_name(raw.unwrap_or_default(), "");
         if summary.is_empty() {
@@ -220,13 +215,36 @@ pub async fn mail(cfg: &HostConfig, tool: &str, raw: Option<&str>) -> Result<Val
         }
         (tool, serde_json::from_str(raw.unwrap_or("{}"))?)
     };
-    let cred = super::client::watch_rpc_sync(
-        &cfg.watch_socket_path(),
-        &json!({"op":"paradev_session","paradev_terminal":id,"engine":engine}),
-    )?;
+    if !args.is_object() || args.get("agent_id").is_some() || args.get("session_secret").is_some() {
+        bail!("expected a JSON object without credentials")
+    }
+    Ok((tool, args))
+}
+
+/// Workers can inherit a terminal ID from the watcher. Use their own mailbox first.
+pub async fn mail(cfg: &HostConfig, tool: &str, raw: Option<&str>) -> Result<Value> {
+    let (tool, args) = mail_args(tool, raw)?;
+    let sock = cfg.watch_socket_path();
+    let cred = if let Some(worker) = crate::hooks::headless_worker_id() {
+        client::watch_rpc_sync_with_timeout(
+            &sock,
+            &json!({"op":"headless_session","worker_id":worker}),
+            client::WATCH_COLD_UPSERT_TIMEOUT,
+        )?
+    } else {
+        let engine = std::env::var("PARADEV_AGENT_ID")
+            .or_else(|_| std::env::var("SUPERSET_AGENT_ID"))
+            .ok();
+        let id = terminal_id()
+            .context("run apo mail from a Paradev agent terminal or headless worker")?;
+        client::watch_rpc_sync(
+            &sock,
+            &json!({"op":"paradev_session","paradev_terminal":id,"engine":engine}),
+        )?
+    };
     let (Some(agent), Some(secret)) = (cred["agent_id"].as_str(), cred["session_secret"].as_str())
     else {
-        bail!("this terminal has not been registered by apo watch");
+        bail!("this session has not been registered by apo watch");
     };
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
@@ -243,9 +261,6 @@ async fn call(
     tool: &str,
     mut args: Value,
 ) -> Result<Value> {
-    if !args.is_object() || args.get("agent_id").is_some() || args.get("session_secret").is_some() {
-        bail!("expected a JSON object without credentials")
-    }
     args["agent_id"] = json!(agent);
     args["session_secret"] = json!(secret);
     let req = JsonRpcRequest {

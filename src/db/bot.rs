@@ -29,7 +29,7 @@ impl Database {
         rotate: bool,
     ) -> Result<String, ApoError> {
         let runtime = kind.runtime();
-        validate_agent_id(&agent_id)?;
+        crate::policy::validate_mailbox_id(&agent_id)?;
         if matches!(agent_id.as_str(), "." | "..") {
             return Err(ApoError::BadRequest(
                 "bot ID must be a URL path segment".into(),

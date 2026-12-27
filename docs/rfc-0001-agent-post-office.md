@@ -189,7 +189,7 @@ sequenceDiagram
 APO uses a **Personal Hub + Asymmetric-to-Federated Peer** topology:
 
 * **Deployment Security Boundary (Mandatory):** To prevent a prompt-injected `untrusted_dev` bash tool from dialing `control.sock`, reading Ed25519 keys, or opening SQLite directly, **`apo serve` MUST run either off-box** (e.g., on a personal remote Tailnet box/VPS) **or under a dedicated OS user (`_apo`)** with `0700` data directory permissions. Never colocate `untrusted_dev` and `privileged_ops` agents under the same OS UID or host token.
-* **Host daemon (`apo watch`):** Authenticates to `GET /v1/host/events` with a **host-scoped token** (never the human Control Plane token), maintains a `Last-Event-ID` SSE stream, serves `~/.apo/watch.sock` (1-line NDJSON, read-only queries + barrier pokes), persists monotonic `event_seq` watermarks, and owns dedicated headless workers via `flock`.
+* **Host daemon (`apo watch`):** Authenticates to `GET /v1/host/events` with a **host-scoped token** (never the human Control Plane token), maintains a `Last-Event-ID` SSE stream, serves `~/.apo/watch.sock` (1-line NDJSON for session registration, unread counts and sync requests), persists `event_seq` watermarks, and owns dedicated headless workers via `flock`.
 * **Human Control Plane:** Accessed via a separate human-only token (stored in macOS Keychain / Touch ID gated) or `_apo`-owned `control.sock`, powering `apo approve`, `apo halt`, and `127.0.0.1` embedded `/ui/approvals/:id`.
 * **Coworkers have two tiers:**
   * **Tier 0 (Zero-Install):** Receives a signed, single-use HTTPS reply link (`https://post.alice.ts.net/reply/<token>`) over Tailnet—answers in a browser with zero daemon or YAML.
@@ -348,13 +348,15 @@ When Bob approves, the deterministic runner atomically transitions `approvals` (
 ## 9. Stateless MCP, `watch.sock` & Runtime Hooks
 
 ### 9.1 Stateless `apo mcp` Proxy
-`apo mcp` is a strictly stateless stdio JSON-RPC 2.0 proxy (built with `rmcp`) forwarding tool calls to `POST /mcp` on `apo serve`. It exposes 7 tools (`list_peers`, `send_message`, `check_inbox`, `read_thread`, `reply_message`, `ack_message`, `update_presence`). `agent_id` and `session_secret` are stamped by `PreToolUse` hooks; `reply_message` records `in_reply_to` and auto-acks referenced messages.
+`apo mcp` forwards stdio JSON-RPC 2.0 calls to `POST /mcp` on `apo serve`. The `PreToolUse` hooks stamp `agent_id` and `session_secret`. Agents use `list_peers` and `update_presence` for discovery, and `send_message`, `check_inbox`, `read_thread`, `reply_message` and `ack_message` for mail.
 
-### 9.2 Host SSE, Read-Only `watch.sock` & Monotonic `event_seq` Watermarks
+**Implementation update.** For longer tasks the recipient can call `start_work` and `renew_work` with the current delivery token. Either participant can call `work_status`. The hub stores the latest attempt in `message_work`, keyed by message ID and bound to the claim version. A reply or acknowledgement finishes the current attempt. An acknowledgement can also record failure or cancellation. The delivery lease limits who can finish the attempt. It cannot undo an external side effect.
+
+### 9.2 Host SSE, `watch.sock` and `event_seq` watermarks
 * **Host-Scoped SSE:** `apo watch` connects to `GET /v1/host/events` using the host token (receiving only events for `host_id`'s sessions—never human approval events) with `Last-Event-ID` backed by `stream_events.event_seq` and `stream_meta.min_retained_event_seq` (emitting `resync_required` if behind retention).
 * **No Write Backdoor on `watch.sock`:** `apo serve` returns the committed `event_seq` on `check_inbox` / `ack_message`. `apo mcp` sends a **read-only barrier poke** `{"op":"sync","min_seq":482}` over `~/.apo/watch.sock` (1-line NDJSON, 50ms connect / 100ms read timeout), causing `apo watch` to wait ≤100ms for its authenticated SSE stream to reach `event_seq >= 482`—never accepting state pushes from untrusted agents.
-* **Fail-Open Hook Guarantee:** If `apo watch` is down or times out (>100ms), `apo hook` exits `0` with `{}` so APO can never brick an interactive coding session.
-* **Persisted Monotonic `event_seq` Watermarks:** `apo watch` persists `last_nudged_seq` per `(runtime, session_id)` in a local SQLite file (keyed on broker `event_seq` when a message became deliverable—fixing delayed-approval ordering bugs that break ULID comparisons). Hooks invoke a single atomic `{"op":"check_and_latch","runtime":...,"session_id":...}` RPC that returns only static unread counts (zero peer text).
+* **Fail-Open Hook Guarantee:** If `apo watch` is down or times out (100 ms for ordinary queries, two seconds for initial registration), `apo hook` exits `0` with `{}` so APO can never brick an interactive coding session.
+* **Persisted `event_seq` watermarks.** If an authenticated hub summary reports a lower cursor after a restore, the watcher resets its inbox and notification watermarks. `apo watch` persists `last_nudged_seq` per `(runtime, session_id)` in a local SQLite file (keyed on broker `event_seq` when a message became deliverable—fixing delayed-approval ordering bugs that break ULID comparisons). Hooks invoke a single atomic `{"op":"check_and_latch","runtime":...,"session_id":...}` RPC that returns only static unread counts (zero peer text).
 
 ### 9.3 Interactive vs. Headless Wake Separation & Exact Hook Contracts
 | Session Type | Hook / Wake Contract | Hard Safety Invariant |
@@ -598,7 +600,7 @@ lock_path = "/tmp/apo-worker-gpu-1.lock"
 
 ## 11. Rust Workspace Layout & Phased Rollout
 
-Single Rust binary (`apo`) built with `axum`, `tokio`, `rmcp`, `rusqlite` (bundled SQLite WAL), `ed25519-dalek`, `sha2`, `jsonschema`, `serde`, `toml`, and `clap`:
+Single Rust binary (`apo`) built with `axum`, `tokio`, `rusqlite` (bundled SQLite WAL), `ed25519-dalek`, `sha2`, `jsonschema`, `serde`, `toml`, and `clap`:
 
 ```text
 apo/
@@ -606,8 +608,8 @@ apo/
 ├── src/
 │   ├── main.rs        # CLI: init | enroll | install | doctor | serve | mcp | watch | hook | approve | halt | trace | contact | audit
 │   ├── server/        # axum: /mcp, /v1/host/*, /v1/control/*, /v1/federation/*, /reply/:token, /ui/approvals/*
-│   ├── mcp/           # Stateless rmcp stdio JSON-RPC 2.0 proxy -> POST /mcp
-│   ├── db/            # SQLite WAL, 16 tables + 7 indexes, immutability triggers, CAS, outbox, single-writer hash audit
+│   ├── mcp/           # Stateless stdio JSON-RPC 2.0 proxy -> POST /mcp
+│   ├── db/            # SQLite WAL (see src/db/schema.rs), immutability triggers, CAS, outbox, single-writer hash audit
 │   ├── crypto/        # Canonical public_authority Ed25519, kid rotation, replay nonces, reply/bootstrap tokens
 │   ├── policy/        # Tiers, sticky session taint, halts, circuit breakers, sandboxed Fast Lane runner
 │   ├── watch/         # /v1/host/events Last-Event-ID SSE, NDJSON watch.sock barrier, event_seq watermarks, macOS notifier, flock wake

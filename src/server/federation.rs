@@ -190,7 +190,11 @@ pub(crate) async fn verify_federation_request(
     }
 
     // Step 3: Contact + kid lookup (reject expired valid_until) with uniform 401 response
-    let contacts_cfg = app.load_contacts().await;
+    let Some(contacts_cfg) = app.try_load_contacts().await else {
+        return Err(ApiError(ApoError::ServiceUnavailable(
+            "federation policy unavailable".into(),
+        )).into_response());
+    };
     let Some(contact) = contacts_cfg.contacts.get(sender_id).cloned() else {
         tracing::warn!(sender = sender_id, "federation auth rejected: unknown_sender");
         return Err(uniform_unauthorized());
@@ -501,6 +505,12 @@ pub(crate) async fn post_federation_inbox(
 
     // Fast Lane execution path (sandboxed, zero LLM)
     if let Some((handler_name, handler_cfg, params_val, permit)) = fast_lane_exec {
+        let Some(execution_fence) = ingest.execution_fence else {
+            return ApiError(ApoError::Conflict(
+                "missing Fast Lane execution lease".into(),
+            ))
+            .into_response();
+        };
         match run_fast_lane_handler_with_permit(&handler_name, &handler_cfg, &params_val, permit)
             .await
         {
@@ -511,8 +521,7 @@ pub(crate) async fn post_federation_inbox(
                     .complete_fast_lane_execution(
                         plane.app.config.owner.clone(),
                         ingest.task_id.clone(),
-                        caller.sender_id.clone(),
-                        handler_name,
+                        execution_fence,
                         output_val.clone(),
                         plane.app.config.default_msg_ttl_secs,
                     )
@@ -547,7 +556,7 @@ pub(crate) async fn post_federation_inbox(
                     .db
                     .fail_fast_lane_execution(
                         ingest.task_id.clone(),
-                        handler_name.clone(),
+                        execution_fence,
                         err.to_string(),
                         retryable,
                     )
@@ -559,6 +568,7 @@ pub(crate) async fn post_federation_inbox(
                         "fail_fast_lane_execution DB update failed: {}",
                         db_err
                     );
+                    return ApiError(db_err).into_response();
                 }
                 let status = match &err {
                     ApoError::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,

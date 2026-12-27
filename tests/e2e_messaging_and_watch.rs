@@ -298,6 +298,7 @@ async fn e2e_two_agent_messaging_sse_replay_resync_halt_and_jsonrpc_compliance()
     .await;
     let framed_text = inbox_b["result"]["content"][0]["text"].as_str().unwrap();
     assert!(framed_text.starts_with("<untrusted_message "));
+    assert!(framed_text.contains(inbox_b["result"]["structuredContent"]["messages"][0]["fence_token"].as_str().unwrap()));
     assert!(framed_text.contains("from=\"agent-a@alice\""));
     assert!(framed_text.contains("tainted=\"true\""));
     assert!(framed_text.contains("subject=\"Schema &lt;urgent&gt; &amp; v2\""));

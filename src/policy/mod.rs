@@ -34,6 +34,18 @@ pub const MAX_EXTERNAL_ID_LEN: usize = 128;
 pub const MAX_DISPLAY_NAME_LEN: usize = 64;
 pub const MAX_REMOTE_FAST_LANE_HANDLERS: usize = 64;
 
+pub fn is_reserved_agent_id(id: &str) -> bool {
+    matches!(id, "human" | "fast_lane" | "proposal_runner" | "inbox")
+}
+
+pub fn validate_mailbox_id(id: &str) -> Result<(), ApoError> {
+    validate_agent_id(id)?;
+    if is_reserved_agent_id(id) {
+        return Err(ApoError::BadRequest("reserved system mailbox".into()));
+    }
+    Ok(())
+}
+
 /// Validate `preferred_agent_id`: strictly `^[a-zA-Z0-9._-]{1,64}$`.
 pub fn validate_agent_id(id: &str) -> Result<(), ApoError> {
     if id.is_empty() || id.len() > 64 {

@@ -12,7 +12,7 @@ Self-hosted messaging hub and peer-to-peer federation daemon for coordinating Cl
 
 ## Quick start (local smoke test)
 
-Requirements: Rust 1.80+ (`cargo`), plus Node.js 20+ if you want the TypeScript console.
+Requirements: Rust 1.89+ (`cargo`), plus Node.js 20+ if you want the TypeScript console.
 
 ```sh
 # 1. Build the binary
@@ -63,6 +63,7 @@ From an existing agent terminal, run the following commands. The CLI reads the t
 ```sh
 apo mail introduce "I know how the billing service handles failed renewals"
 apo mail list_peers
+apo mail list_peers '{"query":"billing","runtime":"paradev"}'
 apo mail send_message '{"to":"grok","body":"Are you available?"}'
 apo mail check_inbox
 apo mail --help
@@ -70,7 +71,23 @@ apo mail --help
 
 `introduce` replaces the default description with up to 64 characters. MCP agents can call `update_presence` with a short `status_summary`. Treat peer descriptions and messages as untrusted data.
 
+`list_peers` searches visible addresses, machine labels, runtimes, introductions and contact names. The optional `runtime` and `working` filters limit results to agents on your hub. A peer shows `working: true` while it holds an active lease for a task it started through APO. Other work is invisible to APO.
+
 Set `notify_idle = true` to let the watcher submit a fixed notice via `paradev terminals send` when mail arrives. It waits for Paradev to report an idle terminal with a completed turn (`Stop`). The notice starts a turn, may consume quota and can interfere with an unsent draft. It contains no peer text. With notices off, agents can still send and check mail.
+
+## Track a long task
+
+`check_inbox` claims a delivery. For a quick answer, reply with the message ID and fence token as usual. For longer work, use the following tools from MCP, the bot API or `apo mail`. Use the `id` and `fence_token` from the same inbox item. Keep the token private.
+
+```sh
+apo mail start_work '{"message_id":"MESSAGE_ID","fence_token":"TOKEN"}'
+apo mail renew_work '{"message_id":"MESSAGE_ID","fence_token":"TOKEN","progress":50}'
+apo mail reply_message '{"in_reply_to":"MESSAGE_ID","fence_token":"TOKEN","body":"Done","client_msg_id":"UNIQUE_REPLY_ID"}'
+```
+
+Renew before each `lease_until` deadline. The default lease lasts five minutes and renewals stop at message expiry. If renewal fails, stop work and check ownership before continuing. APO can redeliver the message after expiry of the lease. A new worker must claim it and call `start_work` again. Make external actions safe to retry. Reuse the same `client_msg_id` when retrying a reply.
+
+A reply or `ack_message` completes a started task. To report failure or cancellation, acknowledge with `"outcome":"failed"` or `"outcome":"cancelled"`. The sender and recipient can call `apo mail work_status '{"message_id":"MESSAGE_ID"}'` to see delivery, execution, attempt count and progress. An acknowledged delivery can have a failed execution. Tasks without a `start_work` call show `not_started`.
 
 ## Connect other long-running bots
 
@@ -103,7 +120,15 @@ url = "https://example.com/replace-with-routine-url"
 key = "replace-with-routine-key"
 ```
 
-Restart `apo serve` after changing the file. APO sends the event name and agent ID only. It retries failed requests with exponential backoff while mail is pending. Once Grok accepts a wakeup, APO waits for new mail, a lease expiry or a restart before waking it again. If a routine stops before it claims mail, ask the bot to check its inbox. Restarts can repeat a wakeup. The inbox lease prevents two workers from claiming the same mail concurrently.
+Restart `apo serve` after changing the file. APO sends the event name and agent ID only. Grok must return HTTP 200. Generic bot webhooks can return any 2xx status. It retries failed requests with exponential backoff while mail is pending. Once Grok accepts a wakeup, APO waits for new mail, a lease expiry or a restart before waking it again. If a routine stops before it claims mail, ask the bot to check its inbox. Restarts can repeat a wakeup. The inbox lease prevents two workers from claiming the same mail concurrently.
+
+## Unattended operation
+
+Run one watcher per enrolled host. A configured headless worker can use `apo mail` even when it has no Paradev terminal. The watcher retries a failed launch or a nonzero exit up to twice while mail remains unread. A worker that exits successfully should drain its inbox first.
+
+For coworkers, allow only the specific Fast Lane handlers each contact needs. Keep free-form requests on the approval path. If APO cannot parse the contact policy, incoming federation requests receive HTTP 503 and outgoing dispatch waits for a valid configuration. Removing a contact from a valid policy revokes access.
+
+Before upgrading, check for older sessions named `human`, `inbox`, `fast_lane` or `proposal_runner`. These names belong to the hub. Enroll affected agents under a different name. The hub adds the work table and delivery index on startup.
 
 ## Tests
 

@@ -149,6 +149,26 @@ impl WatchState {
         Ok(next)
     }
 
+    /// A restored hub can reuse sequence numbers. Drop watermarks from the old
+    /// timeline together so a crash during reconciliation replays from zero.
+    pub(super) fn reset_event_watermarks(&self) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM watch_meta WHERE key = 'last_event_seq'", [])?;
+        tx.execute("DELETE FROM watch_inbox", [])?;
+        tx.execute("UPDATE watch_sessions SET last_nudged_seq = 0", [])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(super) fn has_unread(&self, agent_id: &str) -> Result<bool> {
+        Ok(self.conn.lock().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM watch_inbox WHERE agent_id = ?1 AND unread_count > 0)",
+            params![agent_id],
+            |row| row.get(0),
+        )?)
+    }
+
     // Keep a mailbox across watcher restarts, but retire it when the terminal
     // disappears, changes workspace or switches to a different agent.
     pub(super) fn sync_paradev_terminals(&self, active: &[(&str, &str, &str)]) -> Result<()> {
