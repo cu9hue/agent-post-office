@@ -1,7 +1,6 @@
 use anyhow::Result;
 use rusqlite::Connection;
 
-/// SQLite WAL schema including delivery, execution and trace accounting.
 pub const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS hosts (
     host_id             TEXT PRIMARY KEY,

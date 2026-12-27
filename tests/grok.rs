@@ -741,7 +741,7 @@ async fn reserved_addresses_cannot_be_registered() {
             .await
             .is_err());
     }
-    // Simulate a mailbox enrolled before the reserved ID check.
+    // A legacy mailbox can still have a reserved ID.
     let (_, secret) = db
         .upsert_session(
             host.clone(),

@@ -767,7 +767,7 @@ async fn panel_e2e_from_card_auth_fast_lane_retry_reply_release_synthetic_sender
         .unwrap();
     let human_reply_msg_id = apr_out["reply_message_id"].as_str().unwrap().to_string();
 
-    // Legacy databases may contain sessions created before synthetic names were reserved.
+    // A legacy session can share the synthetic sender's name.
     let (legacy, _) = bob_srv
         .state
         .db

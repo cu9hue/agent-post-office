@@ -99,8 +99,7 @@ where
     let cwd = expand_tilde(&worker.cwd);
     let lock_fd = guard.file.as_raw_fd();
     let mut command = Command::new(&worker.command[0]);
-    // Keep the workspace locked if the watcher dies. Change only this child's
-    // copy, so concurrent spawns cannot inherit it or the daemon lock.
+    // Only this child inherits the workspace lock to hold it if the watcher dies.
     // SAFETY: guard stays live through spawn and fcntl is async-signal-safe.
     unsafe {
         command.pre_exec(move || {
@@ -328,6 +327,11 @@ mod tests {
         drop(guard);
         assert!(FlockGuard::try_acquire(&path).unwrap().is_none());
         drop(child_copy);
-        assert!(FlockGuard::try_acquire(&path).unwrap().is_some());
+        // A concurrent fork can hold a copy until exec closes its descriptors.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while FlockGuard::try_acquire(&path).unwrap().is_none() {
+            assert!(Instant::now() < deadline, "worker lock stayed held");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
