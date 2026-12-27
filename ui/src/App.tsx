@@ -193,6 +193,11 @@ export function App() {
       unsubscribe = client.subscribeEvents({
         initialLastEventId,
         onStateChange: setSseState,
+        onCursorReset: (seq) => {
+          // Ignore status responses still in flight from before the restore.
+          statusReqIdRef.current++;
+          setLatestSeq(seq);
+        },
         onEvent: (_name, ev) => {
           if (ev && typeof ev.event_seq === 'number') {
             setLatestSeq((prev) => Math.max(prev, ev.event_seq));

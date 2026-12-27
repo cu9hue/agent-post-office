@@ -285,6 +285,14 @@ async fn wakeups_retry_without_forwarding_mail_or_consuming_it() {
     };
     use tokio::time::{timeout, Duration};
     let (dir, cfg, db) = hub();
+    let logs = dir.path().join("wake.log");
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(std::fs::File::create(&logs).unwrap())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
     let grok = enroll(dir.path(), "grok");
     let sender = enroll(dir.path(), "sender");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -337,6 +345,13 @@ async fn wakeups_retry_without_forwarding_mail_or_consuming_it() {
         .unwrap();
     server.shutdown_and_drain().await;
     receiver.abort();
+    let output = std::fs::read_to_string(logs).unwrap();
+    assert!(output.contains("http_status=503") && output.contains("http_status=202"));
+    assert!(
+        !output.contains("local-test-key")
+            && !output.contains("/wake")
+            && !output.contains("private test message")
+    );
 }
 
 #[tokio::test]
@@ -901,6 +916,22 @@ async fn execution_is_separate_from_delivery_and_only_current_owner_can_finish()
     let next = call(&worker, &b, "check_inbox", json!({})).await;
     let fence = &next["messages"][0]["fence_token"];
     assert_ne!(fence, &m["fence_token"]);
+    rejected(
+        &worker,
+        &b,
+        "ack_message",
+        json!({"message_id":id,"fence_token":fence}),
+        -32009,
+    )
+    .await;
+    rejected(
+        &worker,
+        &b,
+        "reply_message",
+        json!({"in_reply_to":id,"body":"skipped restart","fence_token":fence}),
+        -32009,
+    )
+    .await;
     assert_eq!(
         call(
             &worker,
@@ -934,7 +965,92 @@ async fn execution_is_separate_from_delivery_and_only_current_owner_can_finish()
 }
 
 #[tokio::test]
-async fn work_outcomes_are_explicit_and_retired_terminals_are_unreachable() {
+async fn inactive_terminals_can_receive_replies_but_not_new_requests() {
+    let (dir, cfg, db) = hub();
+    let worker = bot(dir.path(), "worker");
+    let kp = KeyPair::load_from_path(Path::new(&cfg.key_path)).unwrap();
+    let mut srv = start_server(cfg, db.clone(), kp).await.unwrap();
+    let url = format!("http://{}/mcp", srv.http_addr);
+    let b = format!("{url}/bot/worker");
+    let (host, token) = db
+        .enroll_host_sync("mac", Tier::UntrustedDev, None, "alice")
+        .unwrap();
+    let (_, secret) = db
+        .upsert_session(
+            host.clone(),
+            "paradev".into(),
+            "term".into(),
+            None,
+            None,
+            Some("requester".into()),
+            false,
+        )
+        .await
+        .unwrap();
+    let creds = json!({"agent_id":"requester","session_secret":secret.unwrap()});
+    let mut send = creds.clone();
+    send["to"] = json!("worker");
+    send["body"] = json!("long job");
+    let sent = call(&url, &token, "send_message", send).await;
+    let id = &sent["message_id"];
+    let claim = call(&b, &worker, "check_inbox", json!({})).await;
+    let fence = &claim["messages"][0]["fence_token"];
+    call(
+        &b,
+        &worker,
+        "start_work",
+        json!({"message_id":id,"fence_token":fence}),
+    )
+    .await;
+    db.write_tx_sync(|conn| {
+        conn.execute(
+            "UPDATE sessions SET last_seen_at='2000-01-01T00:00:00Z' WHERE agent_id='requester'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        call(&b, &worker, "list_peers", json!({"runtime":"paradev"})).await["peers"],
+        json!([])
+    );
+    rejected(
+        &b,
+        &worker,
+        "send_message",
+        json!({"to":"requester","body":"test"}),
+        -32003,
+    )
+    .await;
+    call(
+        &b,
+        &worker,
+        "reply_message",
+        json!({"in_reply_to":id,"body":"done","fence_token":fence}),
+    )
+    .await;
+    assert_eq!(
+        call(&b, &worker, "work_status", json!({"message_id":id})).await["execution"],
+        "completed"
+    );
+    assert_eq!(
+        call(&url, &token, "check_inbox", creds).await["messages"][0]["in_reply_to"],
+        *id
+    );
+    db.revoke_host(host.host_id, "alice".into()).await.unwrap();
+    rejected(
+        &b,
+        &worker,
+        "reply_message",
+        json!({"in_reply_to":id,"body":"follow up"}),
+        -32004,
+    )
+    .await;
+    srv.shutdown_and_drain().await;
+}
+
+#[tokio::test]
+async fn work_outcomes_are_explicit() {
     let (dir, cfg, db) = hub();
     let sender = bot(dir.path(), "sender");
     let worker = bot(dir.path(), "worker");
@@ -942,37 +1058,11 @@ async fn work_outcomes_are_explicit_and_retired_terminals_are_unreachable() {
     let mut srv = start_server(cfg, db.clone(), kp).await.unwrap();
     let base = format!("http://{}/mcp/bot", srv.http_addr);
     let (a, b) = (format!("{base}/sender"), format!("{base}/worker"));
-    let (host, _) = db
-        .enroll_host_sync("mac", Tier::UntrustedDev, None, "alice")
-        .unwrap();
-    db.upsert_session(
-        host,
-        "paradev".into(),
-        "oldid".into(),
-        None,
-        None,
-        Some("old".into()),
-        false,
-    )
-    .await
-    .unwrap();
-    db.write_tx_sync(|conn| {
-        conn.execute(
-            "UPDATE sessions SET last_seen_at='2000-01-01T00:00:00Z' WHERE agent_id='old'",
-            [],
-        )?;
-        Ok(())
-    })
-    .unwrap();
-    rejected(
-        &a,
-        &sender,
-        "send_message",
-        json!({"to":"old","body":"test"}),
-        -32003,
-    )
-    .await;
-    for outcome in ["failed", "cancelled"] {
+    for (outcome, expected) in [
+        (json!("failed"), "failed"),
+        (json!("cancelled"), "cancelled"),
+        (Value::Null, "completed"),
+    ] {
         let msg = call(
             &a,
             &sender,
@@ -982,9 +1072,21 @@ async fn work_outcomes_are_explicit_and_retired_terminals_are_unreachable() {
         .await;
         let claim = call(&b, &worker, "check_inbox", json!({})).await;
         let mut args = json!({"message_id":msg["message_id"],"fence_token":claim["messages"][0]["fence_token"]});
+        rejected(
+            &a,
+            &sender,
+            "reply_message",
+            json!({"in_reply_to":msg["message_id"],"body":"bad fence","fence_token":"stray"}),
+            -32009,
+        )
+        .await;
+        let mut premature = args.clone();
+        premature["outcome"] = json!("failed");
+        rejected(&b, &worker, "ack_message", premature, -32009).await;
+        args["progress"] = Value::Null;
         let run = call(&b, &worker, "start_work", args.clone()).await;
         assert_eq!(run["lease_until"], run["expires_at"]);
-        args["outcome"] = json!(outcome);
+        args["outcome"] = outcome;
         call(&b, &worker, "ack_message", args).await;
         let status = call(
             &a,
@@ -994,7 +1096,63 @@ async fn work_outcomes_are_explicit_and_retired_terminals_are_unreachable() {
         )
         .await;
         assert_eq!(status["delivery"], "completed");
-        assert_eq!(status["execution"], outcome);
+        assert_eq!(status["execution"], expected);
     }
+    srv.shutdown_and_drain().await;
+}
+
+#[tokio::test]
+async fn malformed_peer_filters_are_rejected() {
+    let (dir, cfg, db) = hub();
+    let key = bot(dir.path(), "sender");
+    let kp = KeyPair::load_from_path(Path::new(&cfg.key_path)).unwrap();
+    let mut srv = start_server(cfg, db, kp).await.unwrap();
+    let url = format!("http://{}/mcp/bot/sender", srv.http_addr);
+    for args in [
+        json!({"working":"false"}),
+        json!({"query":1}),
+        json!({"runtime":[]}),
+    ] {
+        rejected(&url, &key, "list_peers", args, -32602).await;
+    }
+    srv.shutdown_and_drain().await;
+}
+
+#[tokio::test]
+async fn work_updates_are_limited_without_blocking_replies() {
+    let (dir, mut cfg, db) = hub();
+    cfg.rate_limit_per_min = 1;
+    let sender = bot(dir.path(), "sender");
+    let worker = bot(dir.path(), "worker");
+    let kp = KeyPair::load_from_path(Path::new(&cfg.key_path)).unwrap();
+    let mut srv = start_server(cfg, db, kp).await.unwrap();
+    let base = format!("http://{}/mcp/bot", srv.http_addr);
+    let (a, b) = (format!("{base}/sender"), format!("{base}/worker"));
+    let sent = call(
+        &a,
+        &sender,
+        "send_message",
+        json!({"to":"worker","body":"run"}),
+    )
+    .await;
+    let id = &sent["message_id"];
+    let claim = call(&b, &worker, "check_inbox", json!({})).await;
+    let fence = &claim["messages"][0]["fence_token"];
+    let args = json!({"message_id":id,"fence_token":fence});
+    call(&b, &worker, "start_work", args.clone()).await;
+    for method in ["renew_work", "start_work"] {
+        rejected(&b, &worker, method, args.clone(), -32029).await;
+    }
+    assert_eq!(
+        call(&b, &worker, "work_status", json!({"message_id":id})).await["execution"],
+        "running"
+    );
+    call(
+        &b,
+        &worker,
+        "reply_message",
+        json!({"in_reply_to":id,"body":"done","fence_token":fence}),
+    )
+    .await;
     srv.shutdown_and_drain().await;
 }

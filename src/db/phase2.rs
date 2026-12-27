@@ -2067,97 +2067,12 @@ impl Database {
                     )));
                 }
 
-                // Auto-ack parent message if caller is its recipient (matching Database::reply_message).
+                if let super::ReplyParent::Expired(events) = super::auto_ack_parent_in_tx(
+                    conn, &parent, &owner, &sender_session.agent_id, fence_token.as_deref(), &now,
+                )? {
+                    return Ok((ReplyReleaseOutcome::ParentExpired, events));
+                }
                 let mut emitted = Vec::new();
-                if fence_token.is_some() && parent.to_addr != from_addr {
-                    return Err(ApoError::Conflict("no recipient lease for this reply".into()));
-                }
-                if parent.to_addr == from_addr {
-                    let parent_state = load_message_state(conn, &parent.id)?;
-                    if fence_token.is_some() && parent_state.state != "in_progress" {
-                        return Err(ApoError::Conflict("stale fence_token on reply_message".into()));
-                    }
-                    if let Some(ref exp) = parent_state.expires_at {
-                        if exp.as_str() <= now.as_str()
-                            && !matches!(
-                                parent_state.state.as_str(),
-                                "completed" | "rejected" | "expired"
-                            )
-                        {
-                            let (_, exp_ev) = expire_message_cas_in_tx(
-                                conn,
-                                &parent.id,
-                                &now,
-                                "broker",
-                                Some(&owner),
-                            )?;
-                            if let Some(ev) = exp_ev {
-                                emitted.push(ev);
-                            }
-                            return Ok((ReplyReleaseOutcome::ParentExpired, emitted));
-                        }
-                    }
-
-                    if parent_state.state == "in_progress" {
-                        if parent_state.claimed_by.as_deref()
-                            != Some(sender_session.agent_id.as_str())
-                        {
-                            return Err(ApoError::Conflict(
-                                "lease held by a different agent".to_string(),
-                            ));
-                        }
-                        if let Some(ref expected_fence) = parent_state.fence_token {
-                            let Some(ref provided_fence) = fence_token else {
-                                return Err(ApoError::Conflict(
-                                    "missing fence_token for leased parent message".to_string(),
-                                ));
-                            };
-                            if !constant_time_eq(expected_fence, provided_fence) {
-                                return Err(ApoError::Conflict(
-                                    "stale fence_token on reply_message auto-ack".to_string(),
-                                ));
-                            }
-                        }
-                        if let Some(ref lu) = parent_state.lease_until {
-                            if lu.as_str() <= now.as_str() {
-                                return Err(ApoError::Conflict(
-                                    "delivery lease expired before reply_message".to_string(),
-                                ));
-                            }
-                        }
-                        let acked = transition_state_cas_in_tx(
-                            conn,
-                            &parent.id,
-                            "in_progress",
-                            parent_state.version,
-                            "completed",
-                            &now,
-                            &sender_session.agent_id,
-                            Some((None, None, None)),
-                        )?;
-                        if !acked {
-                            return Err(ApoError::Conflict(
-                                "CAS conflict auto-acking parent message".to_string(),
-                            ));
-                        }
-                    } else if parent_state.state == "delivered" {
-                        let acked = transition_state_cas_in_tx(
-                            conn,
-                            &parent.id,
-                            "delivered",
-                            parent_state.version,
-                            "completed",
-                            &now,
-                            &sender_session.agent_id,
-                            Some((None, None, None)),
-                        )?;
-                        if !acked {
-                            return Err(ApoError::Conflict(
-                                "CAS conflict auto-acking delivered parent message".to_string(),
-                            ));
-                        }
-                    }
-                }
 
                 let to_addr = if parent.from_addr == from_addr {
                     parent.to_addr.clone()

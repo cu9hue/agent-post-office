@@ -138,6 +138,56 @@ impl Database {
     }
 }
 
+// A delivery may never have started work. Once tracked, only the claim that
+// started the current attempt may complete it, even after a lease sweep.
+pub(super) fn complete_delivery_in_tx(
+    conn: &Connection,
+    st: &MessageState,
+    actor: &str,
+    now: &str,
+    outcome: Option<&str>,
+) -> Result<(), ApoError> {
+    let claim = conn
+        .query_row(
+            "SELECT claim_version FROM message_work WHERE message_id=?1 AND outcome IS NULL",
+            [&st.message_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?;
+    if let Some(version) = claim {
+        if st.state != "in_progress" || version != st.version {
+            return Err(ApoError::Conflict(
+                "call start_work on the reclaimed lease before completing".into(),
+            ));
+        }
+        conn.execute(
+            "UPDATE message_work SET outcome=?1, updated_at=?2
+             WHERE message_id=?3 AND claim_version=?4 AND outcome IS NULL",
+            params![outcome.unwrap_or("completed"), now, st.message_id, version],
+        )?;
+    } else if outcome.is_some() {
+        return Err(ApoError::Conflict(
+            "no active execution on this lease".into(),
+        ));
+    }
+
+    if !transition_state_cas_in_tx(
+        conn,
+        &st.message_id,
+        &st.state,
+        st.version,
+        "completed",
+        now,
+        actor,
+        Some((None, None, None)),
+    )? {
+        return Err(ApoError::Conflict(
+            "CAS conflict acknowledging message".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn status(conn: &Connection, id: &str, now: &str) -> Result<Value, ApoError> {
     let st = load_message_state(conn, id)?;
     let run = conn

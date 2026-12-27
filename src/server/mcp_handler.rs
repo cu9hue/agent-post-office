@@ -195,7 +195,7 @@ pub fn mcp_tools_schema() -> Value {
                         "session_secret": { "type": "string" },
                         "message_id": { "type": "string" },
                         "fence_token": { "type": "string" },
-                        "outcome": { "enum":["completed","failed","cancelled"], "description":"Optional result of a started execution" }
+                        "outcome": { "enum":["completed","failed","cancelled",null], "description":"Optional result of a started execution" }
                     }
                 }
             },
@@ -232,7 +232,7 @@ pub fn mcp_tools_schema() -> Value {
         if name != "work_status" {
             input["required"] = json!(["message_id", "fence_token"]);
             input["properties"]["fence_token"] = json!({ "type": "string" });
-            input["properties"]["progress"] = json!({ "type": "integer", "minimum": 0, "maximum": 100 });
+            input["properties"]["progress"] = json!({ "type": ["integer", "null"], "minimum": 0, "maximum": 100 });
         }
         schema["tools"].as_array_mut().unwrap().push(json!({
             "name": name,
@@ -385,6 +385,18 @@ pub(super) async fn call_authenticated(
 
     match tool_name {
         "list_peers" => {
+            if args.get("working").is_some_and(|v| !v.is_boolean())
+                || ["query", "runtime"]
+                    .iter()
+                    .any(|key| args.get(*key).is_some_and(|v| !v.is_string()))
+            {
+                return JsonRpcResponse::err(
+                    id,
+                    -32602,
+                    "query and runtime must be strings and working must be a boolean",
+                    None,
+                );
+            }
             let caller_tier = match Tier::parse(&authed_host.tier) {
                 Ok(t) => t,
                 Err(e) => return JsonRpcResponse::from_apo_error(id, e),
@@ -746,7 +758,7 @@ pub(super) async fn call_authenticated(
                 return JsonRpcResponse::err(id, -32602, "fence_token is required", None);
             };
             let progress = match args.get("progress") {
-                None => None,
+                None | Some(Value::Null) => None,
                 Some(n) => match n.as_u64() {
                     Some(n @ 0..=100) => Some(n as u8),
                     _ => {
@@ -754,6 +766,17 @@ pub(super) async fn call_authenticated(
                     }
                 },
             };
+            // Keep the send/reply budget available even if a worker renews in a loop.
+            if !state.work_rate_limiter.allow_with_limit(
+                &format!("host:{}", authed_host.host_id),
+                state.config.rate_limit_per_min.saturating_mul(2),
+            ) || !state.work_rate_limiter.allow(&session.agent_id)
+            {
+                return JsonRpcResponse::from_apo_error(
+                    id,
+                    ApoError::TooManyRequests("work update rate limit exceeded".into()),
+                );
+            }
             match state
                 .db
                 .update_work(
@@ -1073,7 +1096,7 @@ pub(super) async fn call_authenticated(
                 );
             };
             let outcome = match args.get("outcome") {
-                None => None,
+                None | Some(Value::Null) => None,
                 Some(Value::String(s)) => Some(s.clone()),
                 Some(_) => return JsonRpcResponse::err(id, -32602, "invalid work outcome", None),
             };

@@ -1,4 +1,4 @@
-use apo::watch::install::configure_claude_code;
+use apo::watch::install::{configure_antigravity, configure_claude_code};
 use axum::{
     http::{HeaderMap, StatusCode},
     routing::get,
@@ -52,6 +52,33 @@ fn unrelated_group_that_mentions_apo_hooks_is_unchanged() {
     assert_eq!(updated["hooks"]["Stop"].as_array().unwrap().len(), 2);
 }
 
+#[test]
+fn antigravity_reinstall_leaves_unrelated_commands_and_timeout_overrides_alone() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path();
+    let config = home.join("config.toml");
+    let (settings, _) = configure_antigravity(home, "/old path/apo", &config).unwrap();
+    let mut root: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+    let unrelated = json!({"command": "other hook antigravity Stop --config 'foo'"});
+    root["Stop"][0]["timeoutMs"] = json!(700);
+    root["Stop"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, unrelated.clone());
+    fs::write(&settings, root.to_string()).unwrap();
+
+    configure_antigravity(home, "/new path/apo", &config).unwrap();
+    let updated: Value = serde_json::from_slice(&fs::read(settings).unwrap()).unwrap();
+    let hooks = &updated["Stop"];
+    assert_eq!(hooks.as_array().unwrap().len(), 2);
+    assert_eq!(hooks[0], unrelated);
+    assert_eq!(hooks[1]["timeoutMs"], 700);
+    assert!(hooks[1]["command"]
+        .as_str()
+        .unwrap()
+        .starts_with("'/new path/apo' hook antigravity Stop "));
+}
+
 #[tokio::test]
 async fn first_install_checks_the_host_token_even_when_healthz_passes() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -73,13 +100,19 @@ async fn first_install_checks_the_host_token_even_when_healthz_passes() {
         );
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-    for (token, accepted) in [
-        ("rejected_fixture_token", false),
-        ("valid_fixture_token", true),
+    for (token, accepted, broken_settings) in [
+        ("rejected_fixture_token", false, false),
+        ("valid_fixture_token", true, false),
+        ("valid_fixture_token", true, true),
     ] {
         let tmp = tempdir().unwrap();
+        if broken_settings {
+            fs::write(tmp.path().join(".claude.json"), "{").unwrap();
+        }
         let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_apo"))
             .env("HOME", tmp.path())
+            .env_remove("APO_HOME")
+            .env_remove("APO_HUB_DIR")
             .env("APO_HOST_TOKEN", token)
             .args([
                 "install",
@@ -101,11 +134,74 @@ async fn first_install_checks_the_host_token_even_when_healthz_passes() {
             "[FAIL] host authentication"
         };
         assert!(stdout.contains(expected), "{stdout}");
+        if broken_settings {
+            assert!(stdout.contains("[FAIL] Claude MCP config"), "{stdout}");
+            let doctor = tokio::process::Command::new(env!("CARGO_BIN_EXE_apo"))
+                .env("HOME", tmp.path())
+                .env_remove("APO_HOME")
+                .env_remove("APO_HUB_DIR")
+                .arg("doctor")
+                .output()
+                .await
+                .unwrap();
+            assert!(!doctor.status.success());
+            assert!(String::from_utf8_lossy(&doctor.stdout).contains("[FAIL] Claude MCP config"));
+        }
         for stream in [stdout, stderr] {
             assert!(!stream.contains(token));
             assert!(!stream.contains("private server details"));
         }
     }
+}
+
+#[test]
+fn doctor_checks_reserved_mailboxes_and_contact_policy() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path();
+    let hub = home.join("hub");
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_apo"));
+    let init = cmd
+        .env("HOME", home)
+        .args([
+            "init",
+            "--owner",
+            "alice",
+            "--public-authority",
+            "localhost",
+            "--data-dir",
+        ])
+        .arg(&hub)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    let db = rusqlite::Connection::open(hub.join("apo.db")).unwrap();
+    db.execute_batch(
+        "INSERT INTO hosts(host_id,machine_label,tier,token_hash)
+         VALUES ('h','old-machine','untrusted_dev','unused');
+         INSERT INTO sessions(agent_id,host_id,runtime,runtime_sess_id,session_secret_hash,last_seen_at)
+         VALUES ('inbox','h','claude','old','unused','2025-01-01T00:00:00Z');"
+    ).unwrap();
+
+    let mut check = std::process::Command::new(env!("CARGO_BIN_EXE_apo"));
+    check
+        .env("HOME", home)
+        .env_remove("APO_HOME")
+        .args(["doctor", "--data-dir"])
+        .arg(&hub);
+    let doctor = check.output().unwrap();
+    let report = String::from_utf8_lossy(&doctor.stdout);
+    assert!(doctor.status.success(), "{report}");
+    assert!(
+        report.lines().any(|line| line.contains("[WARN]")
+            && line.contains("inbox@alice")
+            && line.contains("reserved")
+            && line.contains("register")),
+        "{report}"
+    );
+    fs::write(hub.join("contacts.yaml"), "contacts: [").unwrap();
+    let doctor = check.output().unwrap();
+    assert!(!doctor.status.success());
+    assert!(String::from_utf8_lossy(&doctor.stdout).contains("[FAIL] contacts"));
 }
 
 #[test]
@@ -126,20 +222,17 @@ fn systemd_init_guides_private_homes_to_a_service_data_directory() {
             "--write-systemd",
         ]);
     let private = cmd.output().unwrap();
-    assert!(private.status.success());
+    assert!(!private.status.success());
     assert!(String::from_utf8_lossy(&private.stderr).contains("--data-dir /var/lib/apo"));
-    assert!(home.join(".apo/hub/apo-hub.service").exists());
+    assert!(!home.join(".apo/hub").exists());
     assert!(!String::from_utf8_lossy(&private.stdout).contains("sudo chown"));
 
-    let dir = tmp.path().join("service");
-    let service = cmd.arg("--data-dir").arg(&dir).output().unwrap();
-    assert!(
-        service.status.success(),
-        "{}",
-        String::from_utf8_lossy(&service.stderr)
-    );
-    let unit = fs::read_to_string(dir.join("apo-hub.service")).unwrap();
+    let unit = apo::watch::install::render_hub_systemd_unit(
+        "/usr/local/bin/apo",
+        std::path::Path::new("/var/lib/apo"),
+        "_apo",
+    )
+    .unwrap();
     assert!(unit.contains("ExecStart=\"/usr/local/bin/apo\" serve"));
     assert!(unit.contains("ProtectHome=true"));
-    assert!(String::from_utf8_lossy(&service.stdout).contains("/usr/local/bin/apo"));
 }

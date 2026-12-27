@@ -1299,16 +1299,16 @@ impl Database {
                     });
                 }
 
+                // A sleeping terminal can still receive results on a thread it joined.
                 let target_info: Option<(String, String)> = if target_owner == owner && !crate::policy::is_reserved_agent_id(&to_agent_id) {
                     conn.query_row(
                         "SELECT s.host_id, h.tier
                          FROM sessions s
                          JOIN hosts h ON h.host_id = s.host_id
                          WHERE s.agent_id = ?1
-                           AND (s.runtime != 'paradev' OR s.last_seen_at >= ?3)
                            AND h.revoked_at IS NULL
                            AND (h.expires_at IS NULL OR h.expires_at > ?2)",
-                        params![to_agent_id, now, format_utc_rfc3339(now_dt - Duration::minutes(3))],
+                        params![to_agent_id, now],
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()?
@@ -1356,93 +1356,12 @@ impl Database {
                     )));
                 }
 
-                // Auto-ack parent message if caller is its recipient
-                let mut emitted_events = Vec::new();
-                if parent.to_addr == from_addr {
-                    let parent_state = load_message_state(conn, &parent.id)?;
-                    // Item 10: Commit expiry on overdue parent before rejecting!
-                    if let Some(ref exp) = parent_state.expires_at {
-                        if exp.as_str() <= now.as_str()
-                            && !matches!(
-                                parent_state.state.as_str(),
-                                "completed" | "rejected" | "expired"
-                            )
-                        {
-                            let (_, exp_ev) = expire_message_cas_in_tx(
-                                conn,
-                                &parent.id,
-                                &now,
-                                "broker",
-                                Some(&owner),
-                            )?;
-                            if let Some(ev) = exp_ev {
-                                emitted_events.push(ev);
-                            }
-                            return Ok((ReplyOutcome::ParentExpired, emitted_events));
-                        }
-                    }
-
-                    if fence_token.is_some() && parent_state.state != "in_progress" {
-                        return Err(ApoError::Conflict("reply lease no longer active".into()));
-                    }
-                    if parent_state.state == "in_progress" {
-                        if parent_state.claimed_by.as_deref() != Some(sender_session.agent_id.as_str()) {
-                            return Err(ApoError::Conflict(
-                                "lease held by a different agent".to_string(),
-                            ));
-                        }
-                        if let Some(ref expected_fence) = parent_state.fence_token {
-                            let Some(ref provided_fence) = fence_token else {
-                                return Err(ApoError::Conflict(
-                                    "missing fence_token for leased parent message".to_string(),
-                                ));
-                            };
-                            if !constant_time_eq(expected_fence, provided_fence) {
-                                return Err(ApoError::Conflict(
-                                    "stale fence_token on reply_message auto-ack".to_string(),
-                                ));
-                            }
-                        }
-                        if let Some(ref lu) = parent_state.lease_until {
-                            if lu.as_str() <= now.as_str() {
-                                return Err(ApoError::Conflict(
-                                    "delivery lease expired before reply_message".to_string(),
-                                ));
-                            }
-                        }
-                        let acked = transition_state_cas_in_tx(
-                            conn,
-                            &parent.id,
-                            "in_progress",
-                            parent_state.version,
-                            "completed",
-                            &now,
-                            &sender_session.agent_id,
-                            Some((None, None, None)),
-                        )?;
-                        if !acked {
-                            return Err(ApoError::Conflict(
-                                "CAS conflict auto-acking parent message".to_string(),
-                            ));
-                        }
-                    } else if parent_state.state == "delivered" {
-                        let acked = transition_state_cas_in_tx(
-                            conn,
-                            &parent.id,
-                            "delivered",
-                            parent_state.version,
-                            "completed",
-                            &now,
-                            &sender_session.agent_id,
-                            Some((None, None, None)),
-                        )?;
-                        if !acked {
-                            return Err(ApoError::Conflict(
-                                "CAS conflict auto-acking delivered parent message".to_string(),
-                            ));
-                        }
-                    }
+                if let ReplyParent::Expired(events) = auto_ack_parent_in_tx(
+                    conn, &parent, &owner, &sender_session.agent_id, fence_token.as_deref(), &now,
+                )? {
+                    return Ok((ReplyOutcome::ParentExpired, events));
                 }
+                let mut emitted_events = Vec::new();
 
                 let (resolved_thread_id, thread_seq, thread_tainted) =
                     resolve_and_advance_thread_in_tx(
@@ -1893,30 +1812,7 @@ impl Database {
                     }
                 }
 
-                if let Some(ref result) = outcome {
-                    if conn.execute(
-                        "UPDATE message_work SET outcome=?1,updated_at=?2
-                         WHERE message_id=?3 AND claim_version=?4 AND outcome IS NULL",
-                        params![result, now, message_id, st.version],
-                    )? != 1 {
-                        return Err(ApoError::Conflict("no active execution on this lease".into()));
-                    }
-                }
-                let ok = transition_state_cas_in_tx(
-                    conn,
-                    &message_id,
-                    "in_progress",
-                    st.version,
-                    "completed",
-                    &now,
-                    &session.agent_id,
-                    Some((None, None, None)),
-                )?;
-                if !ok {
-                    return Err(ApoError::Conflict(
-                        "CAS conflict acknowledging message".to_string(),
-                    ));
-                }
+                work::complete_delivery_in_tx(conn, &st, &session.agent_id, &now, outcome.as_deref())?;
 
                 let unread_count = count_deliverable_for_addr(conn, &my_addr, &now)?;
                 let stream_ev = insert_stream_event_in_tx(
@@ -2947,6 +2843,64 @@ pub fn is_valid_state_transition(from: &str, to: &str) -> bool {
     }
 }
 
+enum ReplyParent {
+    Ready,
+    Expired(Vec<StreamEvent>),
+}
+
+// Return expiry as a successful transaction outcome so its audit and event commit
+// even though the caller must reject the reply.
+fn auto_ack_parent_in_tx(
+    conn: &Connection,
+    parent: &Message,
+    owner: &str,
+    agent_id: &str,
+    fence: Option<&str>,
+    now: &str,
+) -> Result<ReplyParent, ApoError> {
+    if parent.to_addr != format_address(agent_id, owner) {
+        if fence.is_some() {
+            return Err(ApoError::Conflict("no recipient lease for this reply".into()));
+        }
+        return Ok(ReplyParent::Ready);
+    }
+
+    let st = load_message_state(conn, &parent.id)?;
+    if st.expires_at.as_deref().is_some_and(|exp| exp <= now)
+        && !matches!(st.state.as_str(), "completed" | "rejected" | "expired")
+    {
+        let (_, event) = expire_message_cas_in_tx(conn, &parent.id, now, "broker", Some(owner))?;
+        return Ok(ReplyParent::Expired(event.into_iter().collect()));
+    }
+    if fence.is_some() && st.state != "in_progress" {
+        return Err(ApoError::Conflict("reply lease no longer active".into()));
+    }
+    if st.state == "in_progress" {
+        if st.claimed_by.as_deref() != Some(agent_id) {
+            return Err(ApoError::Conflict("lease held by a different agent".into()));
+        }
+        if let Some(expected) = st.fence_token.as_deref() {
+            let provided = fence.ok_or_else(|| {
+                ApoError::Conflict("missing fence_token for leased parent message".into())
+            })?;
+            if !constant_time_eq(expected, provided) {
+                return Err(ApoError::Conflict(
+                    "stale fence_token on reply_message auto-ack".into(),
+                ));
+            }
+        }
+        if st.lease_until.as_deref().is_some_and(|until| until <= now) {
+            return Err(ApoError::Conflict(
+                "delivery lease expired before reply_message".into(),
+            ));
+        }
+    }
+    if matches!(st.state.as_str(), "delivered" | "in_progress") {
+        work::complete_delivery_in_tx(conn, &st, agent_id, now, None)?;
+    }
+    Ok(ReplyParent::Ready)
+}
+
 /// Normal Transition CAS matching RFC-0001 Section 8.3 with absorbing terminal states & edge check.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn transition_state_cas_in_tx(
@@ -2961,15 +2915,6 @@ pub(crate) fn transition_state_cas_in_tx(
 ) -> Result<bool, ApoError> {
     if !is_valid_state_transition(expected_state, next_state) {
         return Ok(false);
-    }
-
-    // A swept run must be reclaimed before either reply path can acknowledge it.
-    if expected_state == "delivered" && next_state == "completed" && conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM message_work WHERE message_id = ?1 AND outcome IS NULL)",
-        [message_id],
-        |row| row.get::<_, bool>(0),
-    )? {
-        return Err(ApoError::Conflict("reclaim interrupted work before replying".into()));
     }
 
     let updated = if let Some((claimed_by, lease_until, fence_token)) = lease_update {
@@ -3003,13 +2948,6 @@ pub(crate) fn transition_state_cas_in_tx(
     };
 
     if updated == 1 {
-        if expected_state == "in_progress" && next_state == "completed" {
-            conn.execute(
-                "UPDATE message_work SET outcome = 'completed', updated_at = ?1
-                 WHERE message_id = ?2 AND claim_version = ?3 AND outcome IS NULL",
-                params![now, message_id, expected_version],
-            )?;
-        }
         conn.execute(
             "INSERT INTO message_transitions (message_id, from_state, to_state, actor, ts)
              VALUES (?1, ?2, ?3, ?4, ?5)",

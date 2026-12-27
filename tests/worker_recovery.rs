@@ -1,5 +1,6 @@
 use apo::config::{HeadlessWorkerConfig, NotificationsConfig};
 use apo::watch::notify::send_notification;
+use apo::watch::state::WatchState;
 use apo::watch::worker::{try_wake_worker_sync, FlockGuard, WorkerScheduler};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -37,7 +38,12 @@ async fn worker_keeps_only_its_lock_after_watcher_dies() {
             .unwrap();
         let cfg = worker(
             dir,
-            "touch ready; for i in 1 2 3 4 5; do test -f done && exit 0; sleep 1; done",
+            r#"
+            (trap '' HUP; exec sleep 8) </dev/null >/dev/null 2>&1 &
+            echo $! > descendant.pid
+            touch ready
+            for i in 1 2 3 4 5; do test -f done && exit 0; sleep 1; done
+            "#,
         );
         assert!(try_wake_worker_sync(&cfg).unwrap());
         std::thread::sleep(Duration::from_secs(10));
@@ -62,6 +68,16 @@ async fn worker_keeps_only_its_lock_after_watcher_dies() {
     fs::write(dir.join("done"), "").unwrap();
     WorkerScheduler::new(vec![next]).schedule_wake("worker");
     wait_for(&dir.join("restarted")).await;
+    let pid = fs::read_to_string(dir.join("descendant.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        unsafe { libc::kill(pid, libc::SIGTERM) },
+        0,
+        "background process already exited"
+    );
 }
 
 #[tokio::test]
@@ -78,6 +94,76 @@ async fn retry_failed_spawn_without_another_delivery() {
 }
 
 #[tokio::test]
+async fn missing_executable_is_retried_with_literal_arguments() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let argument = "a b; $(touch injected)";
+    let mut cfg = worker(dir, "");
+    cfg.command = vec!["./my worker".into(), argument.into()];
+    WorkerScheduler::new(vec![cfg]).schedule_wake("worker");
+    wait_for(&dir.join("worker.lock")).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let bin = dir.join("my worker");
+    fs::write(
+        &bin,
+        "#!/bin/sh\nprintf '%s' \"$1\" > received\ntouch done\n",
+    )
+    .unwrap();
+    fs::set_permissions(bin, fs::Permissions::from_mode(0o700)).unwrap();
+    wait_for(&dir.join("done")).await;
+    assert_eq!(fs::read_to_string(dir.join("received")).unwrap(), argument);
+    assert!(!dir.join("injected").exists());
+}
+
+async fn worker_in_slow_backoff(dir: &Path) -> (WorkerScheduler, WatchState) {
+    let state = WatchState::open(&dir.join("watch.db")).unwrap();
+    state.record_inbox_update("worker", 1, Some(1), 1).unwrap();
+    let mut cfg = worker(dir, "touch recovered");
+    let workspace = dir.join("workspace");
+    cfg.cwd = workspace.to_string_lossy().into();
+    let scheduler = WorkerScheduler::new(vec![cfg]).with_state(state.clone());
+    scheduler.schedule_wake("worker");
+
+    // Leave the workspace unavailable past all three fast attempts.
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    fs::create_dir(&workspace).unwrap();
+    (scheduler, state)
+}
+
+#[tokio::test(start_paused = true)]
+async fn unread_mail_recovers_after_three_failed_attempts_without_new_delivery() {
+    let tmp = tempdir().unwrap();
+    worker_in_slow_backoff(tmp.path()).await;
+    let recovered = tmp.path().join("workspace/recovered");
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(!recovered.exists());
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    tokio::time::resume();
+    wait_for(&recovered).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn new_delivery_interrupts_slow_backoff() {
+    let tmp = tempdir().unwrap();
+    let (scheduler, state) = worker_in_slow_backoff(tmp.path()).await;
+    state.record_inbox_update("worker", 2, Some(2), 2).unwrap();
+    tokio::time::resume();
+    scheduler.schedule_wake("worker");
+    wait_for(&tmp.path().join("workspace/recovered")).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn draining_inbox_cancels_slow_retry() {
+    let tmp = tempdir().unwrap();
+    let (_, state) = worker_in_slow_backoff(tmp.path()).await;
+    state.record_inbox_update("worker", 0, None, 2).unwrap();
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    tokio::time::resume();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!tmp.path().join("workspace/recovered").exists());
+}
+
+#[tokio::test]
 async fn retry_nonzero_exit_without_another_delivery() {
     let tmp = tempdir().unwrap();
     let dir = tmp.path();
@@ -85,7 +171,7 @@ async fn retry_nonzero_exit_without_another_delivery() {
         dir,
         "if test -f failed; then touch recovered; else touch failed; exit 1; fi",
     );
-    let state = apo::watch::state::WatchState::open(&dir.join("watch.db")).unwrap();
+    let state = WatchState::open(&dir.join("watch.db")).unwrap();
     state.record_inbox_update("worker", 1, Some(1), 1).unwrap();
     WorkerScheduler::new(vec![cfg])
         .with_state(state)
@@ -135,7 +221,7 @@ async fn hanging_notifier_is_killed() {
 async fn external_worker_draining_inbox_cancels_pending_retry() {
     let tmp = tempdir().unwrap();
     let dir = tmp.path();
-    let state = apo::watch::state::WatchState::open(&dir.join("watch.db")).unwrap();
+    let state = WatchState::open(&dir.join("watch.db")).unwrap();
     state.record_inbox_update("worker", 1, Some(1), 1).unwrap();
     let guard = FlockGuard::try_acquire(&dir.join("worker.lock"))
         .unwrap()

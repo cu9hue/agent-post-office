@@ -526,7 +526,7 @@ async fn dispatch_watch_rpc(ctx: &Arc<WatchContext>, req: Value) -> Value {
         // Reject any write backdoor or unknown operation
         other => json!({
             "ok": false,
-            "error": format!("unsupported watch.sock op '{}' (read-only barrier & query interface)", other),
+            "error": format!("unsupported watch.sock op '{}'", other),
         }),
     }
 }

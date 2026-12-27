@@ -1341,6 +1341,13 @@ async fn outbox_defers_unreadable_contacts_until_valid_removal() {
     .await
     .unwrap();
     let app = AppState::new(config, db, KeyPair::generate());
+    let log = tmp.path().join("contacts.log");
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(std::fs::File::create(&log).unwrap())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
     let contacts = tmp.path().join("contacts.yaml");
     std::fs::write(&contacts, "contacts: [").unwrap();
     let conn = Connection::open(&path).unwrap();
@@ -1357,6 +1364,8 @@ async fn outbox_defers_unreadable_contacts_until_valid_removal() {
         )
         .unwrap();
     }
+    let warnings = std::fs::read_to_string(log).unwrap();
+    assert_eq!(warnings.matches("failed to load contacts config").count(), 1);
     std::fs::write(&contacts, "contacts: {}").unwrap();
     process_due_outbox_batch(&app).await;
     let rows = app.db.list_outbox(None, None, None).await.unwrap();

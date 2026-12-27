@@ -345,11 +345,13 @@ impl WatchState {
         Ok(())
     }
 
-    /// Mail that arrives while the notice is in flight still needs its own notice.
+    /// Mark only the sequence sent, and only if a restore hasn't rewound the inbox past it.
     pub(super) fn mark_paradev_notice(&self, terminal_id: &str, seq: i64) -> Result<()> {
         self.conn.lock().unwrap().execute(
             "UPDATE watch_sessions SET last_nudged_seq = MAX(last_nudged_seq, ?1)
-             WHERE runtime = 'paradev' AND runtime_sess_id = ?2",
+             WHERE runtime = 'paradev' AND runtime_sess_id = ?2
+               AND EXISTS (SELECT 1 FROM watch_inbox
+                           WHERE agent_id = watch_sessions.agent_id AND latest_deliverable_seq >= ?1)",
             params![seq, terminal_id],
         )?;
         Ok(())
@@ -426,6 +428,45 @@ impl WatchState {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn late_paradev_notice_cannot_suppress_mail_after_restore() {
+        let dir = TempDir::new().unwrap();
+        let state = WatchState::open(&dir.path().join("watch.db")).unwrap();
+        state
+            .upsert_cached_session("paradev", "s", "a", Some("secret"), 0, None, None)
+            .unwrap();
+        state.record_inbox_update("a", 1, Some(5000), 5000).unwrap();
+        let pending = state.check_and_latch("paradev", "s", false).unwrap();
+
+        // Reconciliation completes while Paradev is sending the notice.
+        state.reset_event_watermarks().unwrap();
+        state.record_inbox_update("a", 1, Some(40), 40).unwrap();
+        state
+            .mark_paradev_notice("s", pending.latest_deliverable_seq)
+            .unwrap();
+        assert!(
+            state
+                .check_and_latch("paradev", "s", true)
+                .unwrap()
+                .should_nudge
+        );
+    }
+
+    #[test]
+    fn paradev_notice_marks_only_the_mail_seen_before_sending() {
+        let dir = TempDir::new().unwrap();
+        let state = WatchState::open(&dir.path().join("watch.db")).unwrap();
+        state
+            .upsert_cached_session("paradev", "s", "a", Some("secret"), 0, None, None)
+            .unwrap();
+        state.record_inbox_update("a", 1, Some(40), 40).unwrap();
+        state.record_inbox_update("a", 2, Some(41), 41).unwrap();
+        state.mark_paradev_notice("s", 40).unwrap();
+        let next = state.check_and_latch("paradev", "s", false).unwrap();
+        assert_eq!(next.last_nudged_seq, 40);
+        assert_eq!(next.latest_deliverable_seq, 41);
+    }
 
     #[test]
     fn persisted_monotonic_watermarks_and_stale_replay_guard() {

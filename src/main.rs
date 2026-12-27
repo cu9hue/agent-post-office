@@ -514,7 +514,11 @@ async fn run_async(cmd: Commands) -> Result<()> {
         )
         .await,
 
-        Commands::Doctor { config, data_dir } => cmd_doctor(config, data_dir).await,
+        Commands::Doctor { config, data_dir } => {
+            let failures = run_doctor(config, data_dir).await?;
+            anyhow::ensure!(failures == 0, "apo doctor detected {failures} failure(s)");
+            Ok(())
+        }
 
         Commands::Serve {
             data_dir,
@@ -674,6 +678,17 @@ fn cmd_init(
     systemd_user: String,
 ) -> Result<()> {
     let dir = data_dir.unwrap_or_else(default_hub_dir);
+    if write_systemd
+        && (dir.is_relative()
+            || ["/home", "/Users", "/root", "/tmp", "/var/tmp"]
+                .iter()
+                .any(|p| dir.starts_with(p))
+            || dirs::home_dir().is_some_and(|home| dir.starts_with(home)))
+    {
+        return Err(anyhow!(
+            "The systemd service needs an absolute data directory outside private homes and temporary directories. Run init with --write-systemd --data-dir /var/lib/apo."
+        ));
+    }
     std::fs::create_dir_all(&dir)?;
     set_dir_mode_0700(&dir)?;
 
@@ -774,19 +789,6 @@ fn cmd_init(
 
         println!("  systemd unit:     {}", unit_path.display());
         println!("  service binary:   {SERVICE_BIN} (root-owned, mode 0755)");
-        if dir.is_relative()
-            || ["/home", "/Users", "/root", "/tmp", "/var/tmp"]
-                .iter()
-                .any(|p| dir.starts_with(p))
-            || dirs::home_dir().is_some_and(|home| dir.starts_with(home))
-        {
-            eprintln!(
-                "warning: {systemd_user} may be unable to access {}. Keep home permissions private.",
-                dir.display()
-            );
-            eprintln!("For a new service, install the binary at {SERVICE_BIN} and run init with --write-systemd --data-dir /var/lib/apo. Do not install this unit as-is.");
-            return Ok(());
-        }
         println!("\nEnsure {systemd_user} can traverse the parent directories.");
         if let Ok(bin) = std::env::current_exe() {
             if bin != Path::new(SERVICE_BIN) {
@@ -988,7 +990,8 @@ async fn cmd_install(
 
     if !skip_doctor {
         println!();
-        cmd_doctor(Some(summary.config_path), None).await?;
+        // Only enrollment errors block install. Other diagnostics remain advisory.
+        run_doctor(Some(summary.config_path), None).await?;
     }
     Ok(())
 }
@@ -1028,9 +1031,10 @@ fn check_file_mode_0600(label: &str, path: &Path, failures: &mut usize) {
     }
 }
 
-async fn cmd_doctor(config: Option<PathBuf>, data_dir: Option<PathBuf>) -> Result<()> {
+async fn run_doctor(config: Option<PathBuf>, data_dir: Option<PathBuf>) -> Result<usize> {
     println!("APO Doctor:");
     let mut failures = 0usize;
+    let mut auth_failed = false;
 
     let cfg_path = config.unwrap_or_else(default_host_config_path);
     if cfg_path.exists() {
@@ -1053,7 +1057,7 @@ async fn cmd_doctor(config: Option<PathBuf>, data_dir: Option<PathBuf>) -> Resul
                             Ok(()) => println!("  [PASS] host authentication"),
                             Err(e) => {
                                 println!("  [FAIL] host authentication: {e}");
-                                failures += 1;
+                                auth_failed = true;
                             }
                         }
                     }
@@ -1160,7 +1164,7 @@ async fn cmd_doctor(config: Option<PathBuf>, data_dir: Option<PathBuf>) -> Resul
                     if let Ok(host_meta) = std::fs::metadata(&cfg_path) {
                         if meta.uid() == host_meta.uid() {
                             println!(
-                                "  [WARN] hub ({}) and host config ({}) share UID {}: agents running as this user can access control.sock and control.token; run `apo serve` under a dedicated `_apo` user (`apo init --write-systemd`) in production",
+                                "  [WARN] hub ({}) and host config ({}) share UID {}: agents running as this user can access control.sock and control.token; run `apo serve` under a dedicated `_apo` user (`apo init --write-systemd --data-dir /var/lib/apo`) in production",
                                 hub_dir.display(),
                                 cfg_path.display(),
                                 meta.uid()
@@ -1171,6 +1175,10 @@ async fn cmd_doctor(config: Option<PathBuf>, data_dir: Option<PathBuf>) -> Resul
             }
         }
         if let Ok(hub_cfg) = HubConfig::load(&hub_toml) {
+            if let Err(err) = ContactsConfig::load(&hub_cfg.contacts_file_path()) {
+                println!("  [FAIL] contacts policy: {err}");
+                failures += 1;
+            }
             check_file_mode_0600("hub key", Path::new(&hub_cfg.key_path), &mut failures);
             check_file_mode_0600("hub db", Path::new(&hub_cfg.db_path), &mut failures);
             let ctrl_tok = hub_dir.join("control.token");
@@ -1184,6 +1192,22 @@ async fn cmd_doctor(config: Option<PathBuf>, data_dir: Option<PathBuf>) -> Resul
                 hub_cfg.load_extra_keypairs(),
             ) {
                 (Ok(db), Ok(kp), Ok(extra_kps)) => {
+                    match db.list_all_sessions().await {
+                        Ok(sessions) => {
+                            for session in sessions {
+                                if apo::policy::is_reserved_agent_id(&session.agent_id) {
+                                    println!(
+                                        "  [WARN] {} is now a reserved system mailbox. This session cannot authenticate. Re-register with a new agent ID and runtime session ID.",
+                                        apo::policy::format_address(&session.agent_id, &hub_cfg.owner)
+                                    );
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            println!("  [FAIL] could not check for reserved session IDs: {e}");
+                            failures += 1;
+                        }
+                    }
                     let cp = PathBuf::from(&hub_cfg.checkpoint_path);
                     let mut keyring = vec![(kp.kid.clone(), kp.public_hex())];
                     for ek in extra_kps {
@@ -1242,10 +1266,8 @@ async fn cmd_doctor(config: Option<PathBuf>, data_dir: Option<PathBuf>) -> Resul
         }
     }
 
-    if failures > 0 {
-        return Err(anyhow!("apo doctor detected {} failure(s)", failures));
-    }
-    Ok(())
+    anyhow::ensure!(!auth_failed, "host authentication failed");
+    Ok(failures)
 }
 
 async fn wait_for_shutdown_signal() -> Result<()> {

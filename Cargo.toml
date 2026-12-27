@@ -2,6 +2,7 @@
 name = "apo"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.89"
 license = "MIT"
 description = "Agent Post Office (APO) - Intra-user hub, Tier 0 coworker links, and Two-Lane federated nodes"
 
@@ -47,3 +48,4 @@ url = "2"
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }

@@ -1483,7 +1483,7 @@ fn init_tailscale_serve_systemd_unit_and_doctor_same_uid_warning() {
     let apo_home = fake_home.join(".apo");
     std::fs::create_dir_all(&fake_home).unwrap();
 
-    // 1. `apo init --trust-tailscale-serve --write-systemd`
+    // PrivateTmp hides the test directory from the service. Render the unit for its real path.
     let init_out = Command::new(bin)
         .args([
             "init",
@@ -1494,7 +1494,6 @@ fn init_tailscale_serve_systemd_unit_and_doctor_same_uid_warning() {
             "--data-dir",
             hub_dir.to_str().unwrap(),
             "--trust-tailscale-serve",
-            "--write-systemd",
         ])
         .output()
         .unwrap();
@@ -1507,6 +1506,13 @@ fn init_tailscale_serve_systemd_unit_and_doctor_same_uid_warning() {
     assert!(cfg.trust_loopback_tailscale_proxy);
     assert_eq!(cfg.peer_active_window_mins, 120);
 
+    apo::watch::install::write_hub_systemd_unit(
+        "/usr/local/bin/apo",
+        std::path::Path::new("/var/lib/apo"),
+        "_apo",
+        &hub_dir.join("apo-hub.service"),
+    )
+    .unwrap();
     let unit = std::fs::read_to_string(hub_dir.join("apo-hub.service")).unwrap();
     assert!(unit.contains("User=_apo"));
     assert!(unit.contains("Group=_apo"));
