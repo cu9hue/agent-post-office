@@ -2,8 +2,8 @@ use crate::config::{expand_tilde, NotificationsConfig};
 use anyhow::Result;
 use serde_json::json;
 use std::path::PathBuf;
-use std::process::Command;
 use std::time::Duration;
+use tokio::process::Command;
 
 pub fn notifier_app_dir() -> PathBuf {
     expand_tilde("~/Library/Application Support/apo/APO Notifier.app")
@@ -55,7 +55,9 @@ pub fn build_notification_argv(
                     "--message".to_string(),
                     message.to_string(),
                 ];
-                if let Some(u) = url.filter(|u| u.starts_with("http://") || u.starts_with("https://")) {
+                if let Some(u) =
+                    url.filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                {
                     args.push("--url".to_string());
                     args.push(u.to_string());
                 }
@@ -130,10 +132,14 @@ pub async fn send_notification(
     }
 
     if let Some((prog, args)) = build_notification_argv(&backend, title, message, url) {
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = Command::new(&prog).args(&args).status();
-        })
-        .await;
+        let mut child = Command::new(prog).args(args).kill_on_drop(true).spawn()?;
+        if tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .is_err()
+        {
+            child.kill().await?;
+            anyhow::bail!("desktop notification timed out");
+        }
     }
     Ok(())
 }

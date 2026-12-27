@@ -13,7 +13,7 @@ use crate::config::{expand_tilde, ContactsConfig, HubConfig};
 use crate::crypto::{constant_time_eq, set_dir_mode_0700, set_file_mode_0600, sha256_hex, KeyPair};
 use crate::db::models::{
     ApoError, AuditVerifyReport, CircuitBreaker, ControlContactInfo, Host, StreamEvent,
-    TraceUsageInput,
+    StreamReplaySnapshot, TraceUsageInput,
 };
 use crate::db::{bot::BotKind, Database};
 use crate::policy::sandbox::FastLaneSemaphores;
@@ -115,6 +115,31 @@ struct ContactsFileFingerprint {
 struct ContactsCache {
     fingerprint: Option<ContactsFileFingerprint>,
     config: ContactsConfig,
+    parse_failed: bool,
+}
+
+impl ContactsCache {
+    fn refresh(&mut self, path: &std::path::Path) -> Result<Option<ContactsConfig>> {
+        let fp = contacts_file_fingerprint(path).context("cannot read contacts metadata")?;
+        if self.fingerprint.as_ref() != Some(&fp) {
+            match ContactsConfig::load(path) {
+                Ok(config) => {
+                    self.config = config;
+                    self.parse_failed = false;
+                    self.fingerprint = Some(fp);
+                }
+                Err(err) => {
+                    // Retry transient I/O errors, but parse malformed YAML only once per version.
+                    if err.is::<serde_yaml::Error>() {
+                        self.fingerprint = Some(fp);
+                        self.parse_failed = true;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok((!self.parse_failed).then(|| self.config.clone()))
+    }
 }
 
 fn contacts_file_fingerprint(path: &std::path::Path) -> Option<ContactsFileFingerprint> {
@@ -152,6 +177,7 @@ pub struct AppState {
     pub events_tx: broadcast::Sender<StreamEvent>,
     pub rate_limiter: AgentRateLimiter,
     pub host_rate_limiter: AgentRateLimiter,
+    work_rate_limiter: AgentRateLimiter,
     pub contact_rate_limiter: AgentRateLimiter,
     pub preauth_ip_rate_limiter: AgentRateLimiter,
     pub preauth_global_rate_limiter: AgentRateLimiter,
@@ -164,7 +190,7 @@ pub struct AppState {
     pub webhook_http: reqwest::Client,
     pub webhook_semaphore: Arc<tokio::sync::Semaphore>,
     pub audit_mirror_tx: tokio::sync::watch::Sender<Option<crate::crypto::AuditCheckpoint>>,
-    contacts_cache: Mutex<ContactsCache>,
+    contacts_cache: Arc<tokio::sync::Mutex<ContactsCache>>,
     global_halt_cancel: Mutex<CancellationToken>,
     scoped_halt_cancels: Mutex<HashMap<String, CancellationToken>>,
     peer_clock_offsets: Mutex<HashMap<String, (i64, Instant)>>,
@@ -187,6 +213,7 @@ impl AppState {
         // Item 6: Attach broadcaster to single-writer DB so StreamEvents emit in exact commit order!
         db.attach_broadcaster(events_tx.clone());
         let rate_limiter = AgentRateLimiter::new(config.rate_limit_per_min);
+        let work_rate_limiter = AgentRateLimiter::new(config.rate_limit_per_min);
         let host_rate_limiter = AgentRateLimiter::new(config.rate_limit_per_min.saturating_mul(2));
         let contact_rate_limiter = AgentRateLimiter::new(config.rate_limit_per_min);
         let preauth_ip_rate_limiter =
@@ -218,6 +245,7 @@ impl AppState {
             events_tx,
             rate_limiter,
             host_rate_limiter,
+            work_rate_limiter,
             contact_rate_limiter,
             preauth_ip_rate_limiter,
             preauth_global_rate_limiter,
@@ -230,7 +258,7 @@ impl AppState {
             webhook_http,
             webhook_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
             audit_mirror_tx,
-            contacts_cache: Mutex::new(ContactsCache::default()),
+            contacts_cache: Arc::default(),
             global_halt_cancel: Mutex::new(CancellationToken::new()),
             scoped_halt_cancels: Mutex::new(HashMap::new()),
             peer_clock_offsets: Mutex::new(HashMap::new()),
@@ -303,66 +331,30 @@ impl AppState {
         Ok(cp_opt)
     }
 
-    /// Load `contacts.yaml` with file-mtime/len/inode caching so repeated requests do zero disk reads
-    /// or YAML parsing while endpoint / key rotations still take effect immediately on file change.
     pub async fn load_contacts(&self) -> ContactsConfig {
-        let path = self.config.contacts_file_path();
-        let cached_fp = self
-            .contacts_cache
-            .lock()
-            .ok()
-            .and_then(|g| g.fingerprint.clone());
-
-        let path_for_io = path.clone();
-        let loaded = tokio::task::spawn_blocking(move || {
-            let current_fp = contacts_file_fingerprint(&path_for_io);
-            if current_fp.is_some() && current_fp == cached_fp {
-                return Ok((current_fp, None));
-            }
-            match ContactsConfig::load(&path_for_io) {
-                Ok(cfg) => Ok((current_fp, Some(cfg))),
-                Err(err) => Err((current_fp, err)),
-            }
-        })
-        .await;
-
-        match loaded {
-            Ok(Ok((_fp, None))) => self
-                .contacts_cache
-                .lock()
-                .map(|g| g.config.clone())
-                .unwrap_or_default(),
-            Ok(Ok((fp, Some(cfg)))) => {
-                if let Ok(mut guard) = self.contacts_cache.lock() {
-                    guard.fingerprint = fp;
-                    guard.config = cfg.clone();
-                }
-                cfg
-            }
-            Ok(Err((fp, err))) => {
-                tracing::warn!(
-                    "failed to load contacts config {}: {}; retaining last known good contacts",
-                    path.display(),
-                    err
-                );
-                if let Ok(mut guard) = self.contacts_cache.lock() {
-                    guard.fingerprint = fp;
-                    return guard.config.clone();
-                }
-                ContactsConfig::default()
-            }
-            Err(join_err) => {
-                tracing::warn!(
-                    "contacts config loader task panicked for {}: {}; retaining last known good contacts",
-                    path.display(),
-                    join_err
-                );
-                self.contacts_cache
-                    .lock()
-                    .map(|g| g.config.clone())
-                    .unwrap_or_default()
-            }
+        match self.try_load_contacts().await {
+            Some(config) => config,
+            None => self.contacts_cache.lock().await.config.clone(),
         }
+    }
+
+    // Federation and outbox dispatch must distinguish a failed read from valid removal.
+    async fn try_load_contacts(&self) -> Option<ContactsConfig> {
+        let path = self.config.contacts_file_path();
+        // Serialize refreshes so an older read cannot overwrite a newer policy.
+        let mut cache = self.contacts_cache.clone().lock_owned().await;
+        let path_for_io = path.clone();
+        let error = match tokio::task::spawn_blocking(move || cache.refresh(&path_for_io)).await {
+            Ok(Ok(config)) => return config,
+            Ok(Err(err)) => err,
+            Err(err) => err.into(),
+        };
+        tracing::warn!(
+            "failed to load contacts config {}: {}. Inbound federation and outbox dispatch paused",
+            path.display(),
+            error
+        );
+        None
     }
 
     /// Return all currently active local Ed25519 keypairs (primary + any rotated keys).
@@ -977,10 +969,9 @@ async fn get_host_events(
         .await?;
 
     let stream = async_stream_sse(
-        snapshot.needs_resync,
-        snapshot.min_retained_event_seq,
+        plane.app.db.clone(),
+        snapshot,
         last_event_id.unwrap_or(0),
-        snapshot.events,
         rx,
         Some(host.host_id),
     );
@@ -1111,10 +1102,9 @@ async fn get_control_events(
         .await?;
 
     let stream = async_stream_sse(
-        snapshot.needs_resync,
-        snapshot.min_retained_event_seq,
+        plane.app.db.clone(),
+        snapshot,
         last_event_id.unwrap_or(0),
-        snapshot.events,
         rx,
         None,
     );
@@ -1662,41 +1652,67 @@ fn sse_event_from_stream_event(ev: &StreamEvent) -> Event {
 }
 
 fn async_stream_sse(
-    needs_resync: bool,
-    min_retained: i64,
+    db: Database,
+    mut snapshot: StreamReplaySnapshot,
     last_event_id: i64,
-    replay: Vec<StreamEvent>,
     rx: broadcast::Receiver<StreamEvent>,
     host_filter: Option<String>,
 ) -> impl Stream<Item = Result<Event, Infallible>> {
     let (tx, mpsc_rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(128);
     tokio::spawn(async move {
         let mut rx = rx;
-        if needs_resync {
-            let ev = Event::default().event("resync_required").data(
-                json!({
-                    "min_retained_event_seq": min_retained,
-                    "last_event_id": last_event_id,
-                })
-                .to_string(),
-            );
-            if tx.send(Ok(ev)).await.is_err() {
-                return;
-            }
-        }
-
         let mut last_sent_seq = last_event_id;
-        for ev in replay {
-            if ev.event_seq > last_sent_seq {
+        loop {
+            if snapshot.needs_resync {
+                let restored = last_sent_seq > snapshot.high_water_seq;
+                let mut payload = json!({
+                    "min_retained_event_seq": snapshot.min_retained_event_seq,
+                    "last_event_id": last_sent_seq,
+                });
+                if restored {
+                    payload["reset_event_seq"] = json!(snapshot.high_water_seq);
+                }
+                let ev = Event::default()
+                    .event("resync_required")
+                    .data(payload.to_string());
+                if tx.send(Ok(ev)).await.is_err() || restored {
+                    return;
+                }
+            }
+
+            let full_page = snapshot.events.len() == crate::db::REPLAY_PAGE_SIZE;
+            for ev in snapshot.events {
                 last_sent_seq = ev.event_seq;
                 if tx.send(Ok(sse_event_from_stream_event(&ev))).await.is_err() {
                     return;
                 }
             }
+            if !full_page || last_sent_seq >= snapshot.high_water_seq {
+                break;
+            }
+            snapshot = match db
+                .query_stream_replay_page(
+                    host_filter.clone(),
+                    Some(last_sent_seq),
+                    Some(snapshot.high_water_seq),
+                )
+                .await
+            {
+                Ok(page) => page,
+                Err(e) => {
+                    tracing::warn!("SSE replay failed: {e}");
+                    return;
+                }
+            };
         }
 
+        drop(db);
         loop {
-            match rx.recv().await {
+            let next = tokio::select! {
+                _ = tx.closed() => return,
+                next = rx.recv() => next,
+            };
+            match next {
                 Ok(ev) => {
                     if ev.event_seq <= last_sent_seq {
                         continue;
@@ -1967,6 +1983,117 @@ pub async fn start_server(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn replay_releases_idle_subscription_when_client_disconnects() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("hub.db")).unwrap();
+        let snapshot = db.query_control_stream_replay_snapshot(None).await.unwrap();
+        let (tx, rx) = broadcast::channel(4);
+        db.attach_broadcaster(tx.clone());
+        drop(async_stream_sse(db, snapshot, 0, rx, None));
+        tokio::time::timeout(Duration::from_secs(1), tx.closed())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn replay_resyncs_when_saved_cursor_exceeds_restored_hub() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("hub.db")).unwrap();
+        db.write_tx_sync(|conn| {
+            conn.execute(
+                "INSERT INTO stream_events (event_seq, ts, event_type, target_host_id, payload_json)
+                 VALUES (4, 'ts', 'test', 'a', '{}')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let host = db
+            .query_host_stream_replay_snapshot("a".into(), Some(10))
+            .await
+            .unwrap();
+        let control = db
+            .query_control_stream_replay_snapshot(Some(10))
+            .await
+            .unwrap();
+        assert!(host.needs_resync && control.needs_resync);
+        let (_tx, rx) = broadcast::channel(4);
+        let stream = async_stream_sse(db, control, 10, rx, None);
+        let body = Sse::new(stream).into_response().into_body();
+        let bytes = tokio::time::timeout(Duration::from_secs(1), axum::body::to_bytes(body, 4096))
+            .await
+            .unwrap()
+            .unwrap();
+        let frame = std::str::from_utf8(&bytes).unwrap();
+        assert!(frame.contains("event: resync_required"));
+        let data = frame
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_str(data).unwrap();
+        assert_eq!(payload["reset_event_seq"], 4);
+    }
+
+    #[tokio::test]
+    async fn replay_pages_to_the_original_boundary_before_live_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("hub.db")).unwrap();
+        db.write_tx_sync(|conn| {
+            conn.execute_batch(
+                "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM seq WHERE n < 600)
+                 INSERT INTO stream_events (event_seq, ts, event_type, target_host_id, payload_json)
+                 SELECT n, 'ts', 'test', CASE WHEN n % 2 = 0 THEN 'a' END, '{}' FROM seq",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let host = db
+            .query_host_stream_replay_snapshot("a".into(), Some(0))
+            .await
+            .unwrap();
+        let control = db
+            .query_control_stream_replay_snapshot(Some(0))
+            .await
+            .unwrap();
+        assert!(host.events.len() < 300 && control.events.len() < 600);
+        db.write_tx_sync(|conn| {
+            conn.execute(
+                "INSERT INTO stream_events (ts, event_type, target_host_id, payload_json)
+                 VALUES ('ts', 'late', 'a', '{}')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        for (snapshot, filter, step) in [(host, Some("a".to_string()), 2), (control, None, 1)] {
+            let (tx, rx) = broadcast::channel(4);
+            for event_seq in [600, 602] {
+                tx.send(StreamEvent {
+                    event_seq,
+                    ts: "ts".into(),
+                    event_type: "live".into(),
+                    target_host_id: Some("a".into()),
+                    target_agent_id: None,
+                    payload_json: "{}".into(),
+                })
+                .unwrap();
+            }
+            drop(tx);
+            let stream = async_stream_sse(db.clone(), snapshot, 0, rx, filter);
+            let body = Sse::new(stream).into_response().into_body();
+            let bytes = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+            let ids: Vec<_> = std::str::from_utf8(&bytes)
+                .unwrap()
+                .lines()
+                .filter_map(|line| line.strip_prefix("id: "))
+                .map(|id| id.parse::<usize>().unwrap())
+                .collect();
+            let expected: Vec<_> = (step..=600).step_by(step).chain([602]).collect();
+            assert_eq!(ids, expected);
+        }
+    }
 
     #[test]
     fn append_vary_preserves_existing_tokens_without_duplicates() {

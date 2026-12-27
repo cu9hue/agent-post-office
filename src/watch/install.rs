@@ -165,6 +165,27 @@ pub fn run_install(opts: &InstallOptions) -> Result<InstallSummary> {
     })
 }
 
+/// Probe a read-only host endpoint. A public health response cannot verify enrollment.
+pub async fn check_host_auth(http: &reqwest::Client, cfg: &HostConfig) -> Result<()> {
+    let token = cfg.read_host_token()?;
+    anyhow::ensure!(!token.is_empty(), "empty host token");
+    let url = format!(
+        "{}/v1/host/inbox/summary",
+        cfg.hub.url.trim_end_matches('/')
+    );
+    let response = http.get(url).bearer_auth(token).send().await?;
+    anyhow::ensure!(
+        response.status().is_success(),
+        "inbox summary returned {}",
+        response.status()
+    );
+    response
+        .json::<super::InboxSummaryResponse>()
+        .await
+        .context("invalid inbox summary")?;
+    Ok(())
+}
+
 /// Generate launchd plist (macOS) or systemd user unit (Linux) for `apo watch`.
 pub fn write_watch_service(
     user_home: &Path,
@@ -248,6 +269,14 @@ pub fn systemd_quote(s: &str) -> String {
     format!("\"{}\"", escaped)
 }
 
+fn is_apo_hook(hook: &Value, prefix: &str, quoted_bin: &str, previous_bin: Option<&str>) -> bool {
+    let Some((bin, args)) = hook["command"].as_str().and_then(|s| s.split_once(prefix)) else {
+        return false;
+    };
+    (bin == quoted_bin || Some(bin) == previous_bin || bin == "apo")
+        && (args.is_empty() || args.starts_with(" --config "))
+}
+
 /// Wire `SessionStart`/`PreToolUse`/`Stop` hooks into `~/.claude/settings.json` and
 /// user-scope `mcpServers.apo` into `~/.claude.json` (where Claude Code loads user MCP servers).
 /// Item 14: Single-quotes paths, passes `--config`, updates existing APO hook entries in place,
@@ -275,6 +304,12 @@ pub fn configure_claude_code(
 
     let quoted_bin = shell_single_quote(apo_bin);
     let quoted_cfg = shell_single_quote(&config_path.to_string_lossy());
+    let claude_json_path = user_home.join(".claude.json");
+    let mut claude_root = read_json_object_or_empty(&claude_json_path)?;
+    let previous_bin = claude_root
+        .get("mcpServers")
+        .and_then(|servers| servers["apo"]["command"].as_str())
+        .map(shell_single_quote);
 
     // Register or update in place SessionStart, PreToolUse (narrowed to mcp__apo__.*), Stop hooks
     let hooks = ensure_object_field(&mut root, "hooks");
@@ -292,11 +327,17 @@ pub fn configure_claude_code(
             .entry(event.to_string())
             .or_insert_with(|| Value::Array(Vec::new()));
         if let Some(list) = arr.as_array_mut() {
-            if let Some(existing) = list.iter_mut().find(|item| {
-                let s = item.to_string();
-                s.contains("hook claude") && s.contains(event)
-            }) {
-                *existing = entry;
+            let prefix = format!(" hook claude {event}");
+            let existing = list
+                .iter_mut()
+                .filter_map(|group| group.get_mut("hooks")?.as_array_mut())
+                .flatten()
+                .find(|hook| {
+                    hook["type"] == "command"
+                        && is_apo_hook(hook, &prefix, &quoted_bin, previous_bin.as_deref())
+                });
+            if let Some(hook) = existing {
+                hook["command"] = Value::String(cmd);
             } else {
                 list.push(entry);
             }
@@ -306,8 +347,6 @@ pub fn configure_claude_code(
     write_json_atomic(&settings_path, &Value::Object(root))?;
 
     // Register user-scope MCP server in `~/.claude.json`
-    let claude_json_path = user_home.join(".claude.json");
-    let mut claude_root = read_json_object_or_empty(&claude_json_path)?;
     let mcp_servers = ensure_object_field(&mut claude_root, "mcpServers");
     mcp_servers.insert(
         "apo".to_string(),
@@ -335,6 +374,13 @@ pub fn configure_antigravity(
     let quoted_bin = shell_single_quote(apo_bin);
     let quoted_cfg = shell_single_quote(&config_path.to_string_lossy());
 
+    let mcp_path = config_dir.join("mcp_config.json");
+    let mut mcp_root = read_json_object_or_empty(&mcp_path)?;
+    let previous_bin = mcp_root
+        .get("mcpServers")
+        .and_then(|servers| servers["apo"]["command"].as_str())
+        .map(shell_single_quote);
+
     // 1. hooks.json (update in place on reinstall, atomic write)
     let hooks_path = config_dir.join("hooks.json");
     let mut hooks_root = read_json_object_or_empty(&hooks_path)?;
@@ -351,11 +397,12 @@ pub fn configure_antigravity(
             .entry(event.to_string())
             .or_insert_with(|| Value::Array(Vec::new()));
         if let Some(list) = arr.as_array_mut() {
-            if let Some(existing) = list.iter_mut().find(|item| {
-                let s = item.to_string();
-                s.contains("hook antigravity") && s.contains(event)
-            }) {
-                *existing = entry;
+            let prefix = format!(" hook antigravity {event}");
+            if let Some(existing) = list
+                .iter_mut()
+                .find(|item| is_apo_hook(item, &prefix, &quoted_bin, previous_bin.as_deref()))
+            {
+                existing["command"] = Value::String(cmd);
             } else {
                 list.push(entry);
             }
@@ -364,8 +411,6 @@ pub fn configure_antigravity(
     write_json_atomic(&hooks_path, &Value::Object(hooks_root))?;
 
     // 2. mcp_config.json (atomic write)
-    let mcp_path = config_dir.join("mcp_config.json");
-    let mut mcp_root = read_json_object_or_empty(&mcp_path)?;
     let servers = ensure_object_field(&mut mcp_root, "mcpServers");
     servers.insert(
         "apo".to_string(),
@@ -524,6 +569,8 @@ pub fn write_hub_systemd_unit(
     Ok(out_path.to_path_buf())
 }
 
+const SYSTEMD_UPGRADE_HINT: &str = "An active watcher keeps its previous configuration. After headless workers finish, run 'systemctl --user restart apo-watch.service' to apply changes.";
+
 /// Format the manual service activation command(s) for the current OS.
 pub fn format_service_start_hint(service_path: &Path) -> String {
     let quoted = shell_single_quote(&service_path.to_string_lossy());
@@ -533,7 +580,7 @@ pub fn format_service_start_hint(service_path: &Path) -> String {
             "launchctl bootout gui/{uid}/dev.apo.watch 2>/dev/null || true; launchctl bootstrap gui/{uid} {quoted}"
         )
     } else {
-        "systemctl --user daemon-reload && systemctl --user enable --now apo-watch.service && loginctl enable-linger \"$USER\"".to_string()
+        format!("systemctl --user daemon-reload && systemctl --user enable --now apo-watch.service && loginctl enable-linger \"$USER\"\n  # {SYSTEMD_UPGRADE_HINT}")
     }
 }
 
@@ -565,35 +612,33 @@ pub fn start_watch_service(service_path: &Path) -> Result<String> {
         }
         Ok(format!("started launchd agent ({})", label_target))
     } else {
-        let reload = Command::new("systemctl")
-            .args(["--user", "daemon-reload"])
-            .output()
-            .context("invoke systemctl --user daemon-reload")?;
-        if !reload.status.success() {
-            let stderr = String::from_utf8_lossy(&reload.stderr).trim().to_string();
-            return Err(anyhow!(
-                "systemctl --user daemon-reload failed ({}): {}",
-                reload.status,
-                stderr
-            ));
-        }
-        let enable = Command::new("systemctl")
-            .args(["--user", "enable", "--now", "apo-watch.service"])
-            .output()
-            .context("invoke systemctl --user enable --now apo-watch.service")?;
-        if !enable.status.success() {
-            let stderr = String::from_utf8_lossy(&enable.stderr).trim().to_string();
-            return Err(anyhow!(
-                "systemctl --user enable --now apo-watch.service failed ({}): {}",
-                enable.status,
-                stderr
-            ));
-        }
-        Ok(
-            "started systemd user service (apo-watch.service); run `loginctl enable-linger \"$USER\"` so it stays running after SSH logout"
-                .to_string(),
-        )
+        start_systemd_service(Path::new("systemctl"))
     }
+}
+
+fn start_systemd_service(systemctl: &Path) -> Result<String> {
+    // A restart kills the entire service cgroup, including workers from older configs.
+    for args in [
+        &["--user", "daemon-reload"][..],
+        &["--user", "enable", "--now", "apo-watch.service"],
+    ] {
+        let operation = args.join(" ");
+        let out = Command::new(systemctl)
+            .args(args)
+            .output()
+            .with_context(|| format!("invoke systemctl {operation}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(anyhow!(
+                "systemctl {operation} failed ({}): {}",
+                out.status,
+                stderr.trim()
+            ));
+        }
+    }
+    Ok(format!(
+        "enabled apo-watch.service. Run `loginctl enable-linger \"$USER\"` to keep it running after SSH logout.\n  {SYSTEMD_UPGRADE_HINT}"
+    ))
 }
 
 #[cfg(unix)]
@@ -636,4 +681,26 @@ fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn systemd_starts_inactive_watchers_without_restarting_active_workers() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("systemctl");
+        std::fs::write(&bin, "#!/bin/sh\necho \"$@\" >> \"$0.calls\"\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let message = start_systemd_service(&bin).unwrap();
+        let calls = std::fs::read_to_string(bin.with_extension("calls")).unwrap();
+        assert_eq!(
+            calls,
+            "--user daemon-reload\n--user enable --now apo-watch.service\n"
+        );
+        assert!(message.contains("systemctl --user restart apo-watch.service"));
+        assert!(message.contains("workers"));
+    }
 }

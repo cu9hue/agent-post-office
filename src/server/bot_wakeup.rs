@@ -63,7 +63,7 @@ fn load_for(db_path: &str, kind: BotKind) -> Result<Vec<Wakeup>> {
 }
 
 impl Wakeup {
-    async fn deliver(&self, app: &AppState) -> Result<()> {
+    async fn deliver(&self, app: &AppState) -> Result<reqwest::StatusCode> {
         let client = build_ssrf_safe_http_client(
             &self.url,
             false,
@@ -78,10 +78,7 @@ impl Wakeup {
             .json(&serde_json::json!({"event":"message.deliverable","agent_id":self.agent_id}))
             .send()
             .await?;
-        if !result.status().is_success() {
-            bail!("webhook rejected");
-        }
-        Ok(())
+        Ok(result.status())
     }
 
     pub(super) async fn run(self, app: Arc<AppState>, mut shutdown: watch::Receiver<bool>) {
@@ -103,8 +100,18 @@ impl Wakeup {
                 .await;
             match seq {
                 Ok(Some(seq)) if delivered != Some(seq) => {
-                    if self.deliver(app).await.is_err() {
-                        tracing::warn!(agent_id=%self.agent_id,"Bot webhook failed, retrying in {delay}s");
+                    // Transport errors can contain the private webhook URL.
+                    let status = self.deliver(app).await.ok();
+                    let accepted = status.is_some_and(|code| match self.kind {
+                        BotKind::Grok => code == reqwest::StatusCode::OK,
+                        BotKind::Bot => code.is_success(),
+                    });
+                    if !accepted {
+                        tracing::warn!(
+                            agent_id = %self.agent_id,
+                            http_status = status.map(|code| code.as_u16()),
+                            "Bot webhook failed, retrying in {delay}s"
+                        );
                         tokio::time::sleep(Duration::from_secs(delay)).await;
                         delay = (delay * 2).min(300);
                         continue;

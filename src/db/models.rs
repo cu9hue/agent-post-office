@@ -54,6 +54,8 @@ pub struct Session {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerInfo {
+    #[serde(default)]
+    pub working: bool,
     pub agent_id: String,
     pub addr: String,
     pub host_id: String,
@@ -149,6 +151,7 @@ pub struct StreamEvent {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamReplaySnapshot {
+    pub high_water_seq: i64,
     pub min_retained_event_seq: i64,
     pub needs_resync: bool,
     pub events: Vec<StreamEvent>,
@@ -359,6 +362,8 @@ pub struct FederationInboundResult {
     pub task_id: String,
     pub state: String,
     pub duplicate: bool,
+    #[serde(skip)]
+    pub execution_fence: Option<String>,
     pub approval: Option<Approval>,
     pub message: Message,
 }

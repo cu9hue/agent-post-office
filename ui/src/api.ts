@@ -290,6 +290,7 @@ export class ApoControlClient {
    */
   subscribeEvents(handlers: {
     initialLastEventId?: number;
+    onCursorReset?: (seq: number) => void;
     onEvent: (eventName: string, event: StreamEvent | null, rawData: string) => void;
     onStateChange: (state: 'connecting' | 'live' | 'reconnecting' | 'error') => void;
     onAuthError?: (status: number, message: string) => void;
@@ -356,10 +357,19 @@ export class ApoControlClient {
             if (eventName === 'resync_required') {
               try {
                 const payload = JSON.parse(rawData) as {
+                  reset_event_seq?: number;
                   min_retained_event_seq?: number;
                   last_sent_seq?: number;
                 };
-                if (typeof payload.min_retained_event_seq === 'number') {
+                if (
+                  typeof payload.reset_event_seq === 'number' &&
+                  Number.isSafeInteger(payload.reset_event_seq) &&
+                  payload.reset_event_seq >= 0 &&
+                  payload.reset_event_seq < lastEventId
+                ) {
+                  lastEventId = payload.reset_event_seq;
+                  handlers.onCursorReset?.(lastEventId);
+                } else if (typeof payload.min_retained_event_seq === 'number') {
                   lastEventId = Math.max(
                     lastEventId,
                     Math.max(0, payload.min_retained_event_seq - 1),

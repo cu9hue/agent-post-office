@@ -14,6 +14,9 @@ pub const APO_TOOL_NAMES: &[&str] = &[
     "list_peers",
     "send_message",
     "check_inbox",
+    "start_work",
+    "renew_work",
+    "work_status",
     "read_thread",
     "reply_message",
     "ack_message",
@@ -91,6 +94,13 @@ pub fn format_static_unread_notice(unread_count: i64) -> String {
     }
 }
 
+pub(crate) fn headless_worker_id() -> Option<String> {
+    let worker_id = std::env::var(APO_HEADLESS_WORKER_ID_ENV).ok()?;
+    let id = worker_id.trim();
+    validate_agent_id(id).ok()?;
+    Some(id.to_string())
+}
+
 /// Resolve the `(runtime, session_id)` key used against `watch.sock`.
 /// Spawned `[[headless_workers]]` children carry `APO_HEADLESS_WORKER_ID` so they share a stable
 /// `("headless", "headless:<agent_id>")` mailbox across wakes and heartbeats.
@@ -98,15 +108,8 @@ pub(crate) fn resolve_hook_session_identity(
     runtime: &str,
     session_id: &str,
 ) -> (String, String, Option<String>) {
-    if let Ok(worker_id) = std::env::var(APO_HEADLESS_WORKER_ID_ENV) {
-        let trimmed = worker_id.trim();
-        if !trimmed.is_empty() && validate_agent_id(trimmed).is_ok() {
-            return (
-                "headless".to_string(),
-                headless_session_id(trimmed),
-                Some(trimmed.to_string()),
-            );
-        }
+    if let Some(id) = headless_worker_id() {
+        return ("headless".to_string(), headless_session_id(&id), Some(id));
     }
     (runtime.to_string(), session_id.to_string(), None)
 }

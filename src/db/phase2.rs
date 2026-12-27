@@ -11,7 +11,10 @@ use crate::db::{
     insert_stream_event_in_tx, load_message, load_message_state, row_to_message,
     transition_state_cas_in_tx, Database,
 };
-use crate::policy::{format_address, parse_address, validate_agent_id, validate_external_id, Tier};
+use crate::policy::{
+    format_address, is_reserved_agent_id, parse_address, validate_agent_id, validate_external_id,
+    Tier,
+};
 use chrono::{Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
@@ -30,6 +33,39 @@ pub struct ApprovalApproveOutcome {
     pub reply_token: Option<String>,
     pub outbox_id: Option<String>,
     pub reply_message_id: Option<String>,
+}
+
+fn finish_fast_lane_in_tx(
+    conn: &Connection,
+    message_id: &str,
+    execution_fence: &str,
+    next_state: &str,
+    now: &str,
+) -> Result<(), ApoError> {
+    let st = load_message_state(conn, message_id)?;
+    if st.state != "in_progress"
+        || st.claimed_by.as_deref() != Some("fast_lane")
+        || st.lease_until.as_deref().is_none_or(|until| until <= now)
+        || !st
+            .fence_token
+            .as_deref()
+            .is_some_and(|token| constant_time_eq(token, execution_fence))
+    {
+        return Err(ApoError::Conflict("stale Fast Lane execution lease".into()));
+    }
+    if !transition_state_cas_in_tx(
+        conn,
+        message_id,
+        "in_progress",
+        st.version,
+        next_state,
+        now,
+        "fast_lane",
+        Some((None, None, None)),
+    )? {
+        return Err(ApoError::Conflict("Fast Lane completion conflict".into()));
+    }
+    Ok(())
 }
 
 impl Database {
@@ -833,12 +869,20 @@ impl Database {
         };
         validate_agent_id(&from_local_part)?;
         let validated_from_addr = format_address(&from_local_part, &verified_sender);
+        let params_str = envelope.structured_params.as_ref().map(Value::to_string);
 
         self.write_tx_emitting(move |conn| {
             let now_dt = Utc::now();
             let now = format_utc_rfc3339(now_dt);
             let fl_lease_secs = fast_lane_lease_secs.unwrap_or(60).clamp(5, 3600);
             let fl_lease_until = compute_expiry_rfc3339(now_dt, fl_lease_secs);
+            let check_halts = || {
+                let scopes = ["global".to_string(), format!("contact:{}", verified_sender)];
+                if let Some(halt) = check_halts_in_tx(conn, &scopes)? {
+                    return Err(ApoError::Halted { scope: halt.scope, reason: halt.reason });
+                }
+                Ok(())
+            };
 
             // 1. Idempotency check FIRST on UNIQUE(origin_owner, remote_msg_id)
             let existing: Option<Message> = conn
@@ -863,6 +907,20 @@ impl Database {
                                 .as_deref()
                                 .is_some_and(|lu| lu <= now.as_str()))
                     {
+                        check_halts()?;
+                        if existing_msg.to_addr != format_address("fast_lane", &local_owner)
+                            || existing_msg.from_addr != validated_from_addr
+                            || existing_msg.kind != envelope.kind
+                            || existing_msg.handler_name != envelope.handler_name
+                            || existing_msg.structured_json != params_str
+                            || existing_msg.subject != envelope.subject
+                            || existing_msg.hop_count != envelope.hop_count
+                        {
+                            return Err(ApoError::Conflict(
+                                "remote_msg_id already used for a different Fast Lane request".into(),
+                            ));
+                        }
+                        let fence = generate_id("fnc");
                         let reclaimed = transition_state_cas_in_tx(
                             conn,
                             &existing_msg.id,
@@ -874,7 +932,7 @@ impl Database {
                             Some((
                                 Some("fast_lane".to_string()),
                                 Some(fl_lease_until.clone()),
-                                Some(generate_id("fnc")),
+                                Some(fence.clone()),
                             )),
                         )?;
                         if reclaimed {
@@ -883,6 +941,7 @@ impl Database {
                                     task_id: existing_msg.id.clone(),
                                     state: "in_progress".to_string(),
                                     duplicate: false,
+                                    execution_fence: Some(fence),
                                     approval: None,
                                     message: existing_msg,
                                 },
@@ -905,6 +964,7 @@ impl Database {
                         task_id: existing_msg.id.clone(),
                         state: st.state,
                         duplicate: true,
+                        execution_fence: None,
                         approval: apr,
                         message: existing_msg,
                     },
@@ -913,13 +973,7 @@ impl Database {
             }
 
             // 2. Halts check (`global` and `contact:<sender>`)
-            let halt_scopes = vec!["global".to_string(), format!("contact:{}", verified_sender)];
-            if let Some(halt) = check_halts_in_tx(conn, &halt_scopes)? {
-                return Err(ApoError::Halted {
-                    scope: halt.scope,
-                    reason: halt.reason,
-                });
-            }
+            check_halts()?;
 
             // 3. Hop ceiling check
             let effective_hop = envelope.hop_count;
@@ -987,7 +1041,7 @@ impl Database {
                     if let Ok((parent_agent, parent_owner)) =
                         parse_address(&pm.from_addr, &local_owner)
                     {
-                        if parent_owner == local_owner {
+                        if parent_owner == local_owner && !is_reserved_agent_id(&parent_agent) {
                             conn.query_row(
                                 "SELECT EXISTS(SELECT 1 FROM sessions WHERE agent_id = ?1)",
                                 params![parent_agent],
@@ -1091,10 +1145,6 @@ impl Database {
 
             let (lane, body_to_store, structured_json_to_store, to_addr) = if is_fast_lane {
                 // Fast Lane: strictly STRIP any freeform body!
-                let params_str = envelope
-                    .structured_params
-                    .as_ref()
-                    .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string()));
                 (
                     "fast_lane",
                     None,
@@ -1103,10 +1153,6 @@ impl Database {
                 )
             } else if is_reply_to_local_outbound {
                 let pm = parent_local_msg.as_ref().unwrap();
-                let params_str = envelope
-                    .structured_params
-                    .as_ref()
-                    .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string()));
                 let body_val = if envelope.body.is_some() {
                     envelope.body.clone()
                 } else {
@@ -1119,10 +1165,6 @@ impl Database {
                 };
                 (reply_lane, body_val, params_str, pm.from_addr.clone())
             } else {
-                let params_str = envelope
-                    .structured_params
-                    .as_ref()
-                    .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string()));
                 (
                     "ad_hoc",
                     envelope.body.clone(),
@@ -1182,7 +1224,7 @@ impl Database {
             let mut created_approval = None;
 
             if is_fast_lane {
-                transition_state_cas_in_tx(
+                let claimed = transition_state_cas_in_tx(
                     conn,
                     &msg_id,
                     "queued",
@@ -1196,6 +1238,9 @@ impl Database {
                         Some(generate_id("fnc")),
                     )),
                 )?;
+                if !claimed {
+                    return Err(ApoError::Conflict("Fast Lane claim failed".into()));
+                }
                 append_audit_in_tx(
                     conn,
                     &now,
@@ -1358,6 +1403,7 @@ impl Database {
                     task_id: msg_id,
                     state: st.state,
                     duplicate: false,
+                    execution_fence: st.fence_token,
                     approval: created_approval,
                     message: msg,
                 },
@@ -1373,8 +1419,7 @@ impl Database {
         &self,
         local_owner: String,
         inbound_msg_id: String,
-        contact_id: String,
-        handler_name: String,
+        execution_fence: String,
         output_val: Value,
         default_ttl_secs: i64,
     ) -> Result<(Message, String /* outbox_id */), ApoError> {
@@ -1382,19 +1427,9 @@ impl Database {
             let now_dt = Utc::now();
             let now = format_utc_rfc3339(now_dt);
             let inbound = load_message(conn, &inbound_msg_id)?;
-            let st = load_message_state(conn, &inbound_msg_id)?;
-            if st.state == "in_progress" {
-                let _ = transition_state_cas_in_tx(
-                    conn,
-                    &inbound_msg_id,
-                    "in_progress",
-                    st.version,
-                    "completed",
-                    &now,
-                    "fast_lane",
-                    Some((None, None, None)),
-                )?;
-            }
+            finish_fast_lane_in_tx(conn, &inbound_msg_id, &execution_fence, "completed", &now)?;
+            let contact_id = &inbound.origin_owner;
+            let handler_name = &inbound.handler_name;
 
             let thread_seq: i64 = conn.query_row(
                 "SELECT next_thread_seq FROM threads WHERE thread_id = ?1",
@@ -1500,27 +1535,15 @@ impl Database {
     pub async fn fail_fast_lane_execution(
         &self,
         inbound_msg_id: String,
-        handler_name: String,
+        execution_fence: String,
         error_msg: String,
         retryable: bool,
     ) -> Result<(), ApoError> {
         self.write_tx(move |conn| {
             let now = utc_now_rfc3339();
             let inbound = load_message(conn, &inbound_msg_id)?;
-            let st = load_message_state(conn, &inbound_msg_id)?;
-            if st.state == "in_progress" {
-                let next_state = if retryable { "delivered" } else { "rejected" };
-                let _ = transition_state_cas_in_tx(
-                    conn,
-                    &inbound_msg_id,
-                    "in_progress",
-                    st.version,
-                    next_state,
-                    &now,
-                    "fast_lane",
-                    Some((None, None, None)),
-                )?;
-            }
+            let next_state = if retryable { "delivered" } else { "rejected" };
+            finish_fast_lane_in_tx(conn, &inbound_msg_id, &execution_fence, next_state, &now)?;
             append_audit_in_tx(
                 conn,
                 &now,
@@ -1529,7 +1552,7 @@ impl Database {
                 "fast_lane",
                 &json!({
                     "inbound_message_id": inbound.id,
-                    "handler_name": handler_name,
+                    "handler_name": inbound.handler_name,
                     "error": error_msg,
                     "retryable": retryable,
                 })
@@ -2044,91 +2067,12 @@ impl Database {
                     )));
                 }
 
-                // Auto-ack parent message if caller is its recipient (matching Database::reply_message).
-                let mut emitted = Vec::new();
-                if parent.to_addr == from_addr {
-                    let parent_state = load_message_state(conn, &parent.id)?;
-                    if let Some(ref exp) = parent_state.expires_at {
-                        if exp.as_str() <= now.as_str()
-                            && !matches!(
-                                parent_state.state.as_str(),
-                                "completed" | "rejected" | "expired"
-                            )
-                        {
-                            let (_, exp_ev) = expire_message_cas_in_tx(
-                                conn,
-                                &parent.id,
-                                &now,
-                                "broker",
-                                Some(&owner),
-                            )?;
-                            if let Some(ev) = exp_ev {
-                                emitted.push(ev);
-                            }
-                            return Ok((ReplyReleaseOutcome::ParentExpired, emitted));
-                        }
-                    }
-
-                    if parent_state.state == "in_progress" {
-                        if parent_state.claimed_by.as_deref()
-                            != Some(sender_session.agent_id.as_str())
-                        {
-                            return Err(ApoError::Conflict(
-                                "lease held by a different agent".to_string(),
-                            ));
-                        }
-                        if let Some(ref expected_fence) = parent_state.fence_token {
-                            let Some(ref provided_fence) = fence_token else {
-                                return Err(ApoError::Conflict(
-                                    "missing fence_token for leased parent message".to_string(),
-                                ));
-                            };
-                            if !constant_time_eq(expected_fence, provided_fence) {
-                                return Err(ApoError::Conflict(
-                                    "stale fence_token on reply_message auto-ack".to_string(),
-                                ));
-                            }
-                        }
-                        if let Some(ref lu) = parent_state.lease_until {
-                            if lu.as_str() <= now.as_str() {
-                                return Err(ApoError::Conflict(
-                                    "delivery lease expired before reply_message".to_string(),
-                                ));
-                            }
-                        }
-                        let acked = transition_state_cas_in_tx(
-                            conn,
-                            &parent.id,
-                            "in_progress",
-                            parent_state.version,
-                            "completed",
-                            &now,
-                            &sender_session.agent_id,
-                            Some((None, None, None)),
-                        )?;
-                        if !acked {
-                            return Err(ApoError::Conflict(
-                                "CAS conflict auto-acking parent message".to_string(),
-                            ));
-                        }
-                    } else if parent_state.state == "delivered" {
-                        let acked = transition_state_cas_in_tx(
-                            conn,
-                            &parent.id,
-                            "delivered",
-                            parent_state.version,
-                            "completed",
-                            &now,
-                            &sender_session.agent_id,
-                            Some((None, None, None)),
-                        )?;
-                        if !acked {
-                            return Err(ApoError::Conflict(
-                                "CAS conflict auto-acking delivered parent message".to_string(),
-                            ));
-                        }
-                    }
+                if let super::ReplyParent::Expired(events) = super::auto_ack_parent_in_tx(
+                    conn, &parent, &owner, &sender_session.agent_id, fence_token.as_deref(), &now,
+                )? {
+                    return Ok((ReplyReleaseOutcome::ParentExpired, events));
                 }
+                let mut emitted = Vec::new();
 
                 let to_addr = if parent.from_addr == from_addr {
                     parent.to_addr.clone()

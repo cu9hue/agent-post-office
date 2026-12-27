@@ -6,7 +6,7 @@ use rusqlite::Connection;
 use tempfile::TempDir;
 
 #[test]
-fn schema_has_all_16_tables_7_indexes_and_wal_mode() {
+fn schema_has_expected_tables_indexes_and_wal_mode() {
     let tmp = TempDir::new().unwrap();
     let db_path = tmp.path().join("apo.db");
     let _db = Database::open(&db_path).unwrap();
@@ -40,6 +40,7 @@ fn schema_has_all_16_tables_7_indexes_and_wal_mode() {
         "thread_participants",
         "messages",
         "message_state",
+        "message_work",
         "message_transitions",
         "outbox",
         "approvals",
@@ -55,12 +56,7 @@ fn schema_has_all_16_tables_7_indexes_and_wal_mode() {
     for t in expected_tables {
         assert!(tables.contains(&t.to_string()), "missing table: {}", t);
     }
-    assert_eq!(
-        tables.len(),
-        17,
-        "expected 16 core tables + trace_usage (17 total), got {:?}",
-        tables
-    );
+    assert_eq!(tables.len(), expected_tables.len());
 
     let mut idx_stmt = conn
         .prepare("SELECT name FROM sqlite_master WHERE type='index' AND name LIKE 'idx_%'")
@@ -78,6 +74,7 @@ fn schema_has_all_16_tables_7_indexes_and_wal_mode() {
         "idx_msg_state_lease",
         "idx_msg_state_expires",
         "idx_stream_host_seq",
+        "idx_stream_delivery_message",
         "idx_approvals_pending",
         "idx_approvals_message_id",
         "idx_nonces_expires",
@@ -86,7 +83,7 @@ fn schema_has_all_16_tables_7_indexes_and_wal_mode() {
     for idx in expected_indexes {
         assert!(indexes.contains(&idx.to_string()), "missing index: {}", idx);
     }
-    assert_eq!(indexes.len(), 10);
+    assert_eq!(indexes.len(), expected_indexes.len());
 }
 
 #[tokio::test]
