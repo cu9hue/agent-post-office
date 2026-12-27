@@ -4,19 +4,19 @@ One entry per named abstraction the code thinks in terms of. Alphabetical.
 
 ## AgentRateLimiter
 What: In-memory per-key token-bucket rate limiter shared across host, agent, and pre-auth request planes.
-Owns: Per-key token balances refilled continuously over a 60-second window; evicts fully refilled buckets when over 1,024 keys.
+Owns: Per-key token balances refill over a 60-second window. Work updates have a separate budget from messages. Fully refilled buckets are evicted above 1,024 keys.
 Where: `src/server/mod.rs`
 Depends on: —
 
 ## ApoControlClient
 What: Browser client for the Human Control Plane REST endpoints and header-authenticated SSE stream.
-Owns: Bearer token auth handling (never in query strings), `Last-Event-ID` cursor tracking, `resync_required` floor updates, and cancellable reconnect backoff.
+Owns: Bearer token auth handling (never in query strings), `Last-Event-ID` cursor tracking, retention and restore cursors from `resync_required`, and cancellable reconnect backoff.
 Where: `ui/src/api.ts`
 Depends on: —
 
 ## AppState
 What: Shared runtime container coordinating all planes, background loops, and caches of an `apo serve` hub.
-Owns: Active signing keys, cached contacts with a required policy read for federation and outbox dispatch, rate limiters, scoped halt cancellation tokens (captured before DB checks), and peer clock-skew offsets (clamped to ±300s with 600s TTL).
+Owns: Active signing keys, cached contacts and parse failures keyed by file metadata, rate limiters, scoped halt cancellation tokens (captured before DB checks), and peer clock-skew offsets (clamped to ±300s with 600s TTL).
 Where: `src/server/mod.rs`
 Depends on: AgentRateLimiter, AuditCheckpoint, Database, FastLaneSemaphores, KeyPair, UiAuthStore
 
@@ -52,7 +52,7 @@ Depends on: —
 
 ## FlockGuard
 What: Cross-process non-blocking exclusive `flock` RAII guard used for daemon and headless-worker single-ownership locks.
-Owns: A file descriptor that the worker inherits. The waiter unlocks it when the worker exits, or the last descriptor closes if the watcher dies.
+Owns: The supervisor holds the lock descriptor until the foreground worker exits. Worker subprocesses never inherit it.
 Where: `src/watch/worker.rs`
 Depends on: —
 
@@ -106,6 +106,6 @@ Depends on: —
 
 ## WorkerScheduler
 What: Debounced, starvation-free wake scheduler for headless remote workers owned by `apo watch`.
-Owns: Per-worker slots cap debounce at 3x `debounce_ms` and coalesce arrivals during a run. The scheduler waits for the lock and retries failed runs up to twice while mail remains unread.
+Owns: Per-worker slots cap debounce at 3x `debounce_ms` and coalesce arrivals during a run. After two quick retries, the watcher backs off from 30 seconds to five minutes while mail remains unread. New arrivals interrupt the wait.
 Where: `src/watch/worker.rs`
 Depends on: FlockGuard, WatchState

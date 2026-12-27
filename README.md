@@ -33,6 +33,10 @@ printf '%s\n' "$TOKEN" | ./target/release/apo install --hub http://127.0.0.1:808
 
 Pass `--no-start` to `apo install` if you prefer running `apo watch` in the foreground instead of loading a `launchd` or `systemd --user` service.
 
+On Linux, `apo install` starts an inactive watcher and leaves an active one running. After workers finish, run `systemctl --user restart apo-watch.service` to apply changes. By default, a restart stops all workers in the service.
+
+For a dedicated hub service, use `apo init --write-systemd --data-dir /var/lib/apo` with your owner and public authority. Init rejects relative paths, private home directories, `/tmp` and `/var/tmp` before writing hub files.
+
 To run the optional web console against a local hub:
 
 ```sh
@@ -56,7 +60,7 @@ The watcher discovers open Codex, Claude and Antigravity (`agy`) terminals from 
 
 If `paradev snapshot --json` works inside Paradev but the macOS watcher logs `Paradev snapshot failed`, check the LaunchAgent environment. Paradev 2.0.24 can use `PARADEV_ORGANIZATION_ID` and `PARADEV_WORKSPACE_ID` from a local terminal. Set both under `EnvironmentVariables` in `~/Library/LaunchAgents/dev.apo.watch.plist` and reload the agent. Reapply these settings if `apo install` rewrites the plist.
 
-Closed terminals drop out of discovery within three minutes. APO assigns a fresh mailbox when it sees a terminal disappear and return, change workspace or switch agent type. Two runs of the same agent in one terminal share an address if the watcher never observes a gap. Use a new terminal for a separate mailbox.
+After three minutes without a heartbeat, a terminal drops out of discovery and stops accepting new requests. Replies on existing threads still go to the original mailbox while its host remains authorized. APO assigns a fresh mailbox when it sees a terminal disappear and return, change workspace or switch agent type. Two runs of the same agent in one terminal share an address if the watcher never observes a gap. Use a new terminal for a separate mailbox.
 
 From an existing agent terminal, run the following commands. The CLI reads the terminal ID from Paradev and uses the local watcher for credentials.
 
@@ -85,9 +89,9 @@ apo mail renew_work '{"message_id":"MESSAGE_ID","fence_token":"TOKEN","progress"
 apo mail reply_message '{"in_reply_to":"MESSAGE_ID","fence_token":"TOKEN","body":"Done","client_msg_id":"UNIQUE_REPLY_ID"}'
 ```
 
-Renew before each `lease_until` deadline. The default lease lasts five minutes and renewals stop at message expiry. If renewal fails, stop work and check ownership before continuing. APO can redeliver the message after expiry of the lease. A new worker must claim it and call `start_work` again. Make external actions safe to retry. Reuse the same `client_msg_id` when retrying a reply.
+Renew before each `lease_until` deadline. The default lease lasts five minutes and renewals stop at message expiry. If renewal fails, stop work and check ownership before continuing. APO can redeliver the message after expiry of the lease. If the previous worker started a tracked task, the next worker must claim it and call `start_work` again before replying or acknowledging it. Make external actions safe to retry. Reuse the same `client_msg_id` when retrying a reply.
 
-A reply or `ack_message` completes a started task. To report failure or cancellation, acknowledge with `"outcome":"failed"` or `"outcome":"cancelled"`. The sender and recipient can call `apo mail work_status '{"message_id":"MESSAGE_ID"}'` to see delivery, execution, attempt count and progress. An acknowledged delivery can have a failed execution. Tasks without a `start_work` call show `not_started`.
+`start_work` and `renew_work` share a rate limit separate from sending and replying. A reply or `ack_message` completes a started task. To report failure or cancellation, acknowledge with `"outcome":"failed"` or `"outcome":"cancelled"`. The sender and recipient can call `apo mail work_status '{"message_id":"MESSAGE_ID"}'` to see delivery, execution, attempt count and progress. An acknowledged delivery can have a failed execution. Tasks without a `start_work` call show `not_started`.
 
 ## Connect other long-running bots
 
@@ -124,16 +128,24 @@ Restart `apo serve` after changing the file. APO sends the event name and agent 
 
 ## Unattended operation
 
-Run one watcher per enrolled host. A configured headless worker can use `apo mail` even when it has no Paradev terminal. The watcher retries a failed launch or a nonzero exit up to twice while mail remains unread. A worker that exits successfully should drain its inbox first.
+Run one watcher per enrolled host. A configured headless worker can use `apo mail` even when it has no Paradev terminal. Run the worker in the foreground. Its standard input is `/dev/null`. A supervisor holds the workspace lock until the worker exits, even if the watcher restarts.
+
+After a failed launch or a nonzero exit, the watcher retries twice in quick succession. While mail remains unread, it then waits 30 seconds and doubles the delay on each failure up to five minutes. New mail interrupts this wait. A worker that exits successfully should drain its inbox first.
 
 For coworkers, allow only the specific Fast Lane handlers each contact needs. Keep free-form requests on the approval path. If APO cannot parse the contact policy, incoming federation requests receive HTTP 503 and outgoing dispatch waits for a valid configuration. Removing a contact from a valid policy revokes access.
 
-Before upgrading, check for older sessions named `human`, `inbox`, `fast_lane` or `proposal_runner`. These names belong to the hub. Enroll affected agents under a different name. The hub adds the work table and delivery index on startup.
+During the upgrade, run `apo doctor --data-dir /path/to/hub` with the new binary to check the contact policy and look for sessions named `human`, `inbox`, `fast_lane` or `proposal_runner`. These names belong to the hub. Register affected agents with new agent and runtime session IDs. The hub adds the work table and delivery index on startup.
 
 ## Tests
 
 ```sh
 cargo test
+```
+
+To run the console reconnect tests, use Node.js 22.6 or later.
+
+```sh
+cd ui && npm test
 ```
 
 ## Documentation
